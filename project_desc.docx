@@ -1,0 +1,6833 @@
+```python
+import pypdf
+import pandas as pd
+
+for pdf_name in ["track_b_progress_presentation (1).pdf", "QAMP2026_QEC_IBM_Quantum_Hardware.pptx"]:
+    print("=========================================")
+    print("FILE:", pdf_name)
+    reader = pypdf.PdfReader(pdf_name)
+    print("Num pages:", len(reader.pages))
+    for i, page in enumerate(reader.pages):
+        print(f"--- Page {i+1} ---")
+        print(page.extract_text())
+
+for csv_name in ["ibm_phoenix_calibrations_2026-12-08T16_18_42Z.csv", "ibm_chicago_calibrations_2026-12-08T18_10_42Z.csv"]:
+    df = pd.read_csv(csv_name)
+    print("=========================================")
+    print("CSV:", csv_name, df.shape)
+    for col in df.columns:
+        s = df[col]
+        if pd.api.types.is_numeric_dtype(s):
+            print(f"  {col}: non-null={s.notna().sum()}/{len(s)}, mean={s.mean():.6g}, median={s.median():.6g}, std={s.std():.6g}, min={s.min():.6g}, max={s.max():.6g}")
+        else:
+            print(f"  {col}: non-null={s.notna().sum()}/{len(s)}, unique={s.nunique()}, sample={list(s.dropna().unique()[:4])}")
+
+
+```
+
+```text
+=========================================
+FILE: track_b_progress_presentation (1).pdf
+Num pages: 12
+--- Page 1 ---
+Track B: a minimal model of IBM Nighthawk
+for surface-code memory
+QAMP 2026, "Scaling the surface code on IBM Nighthawk"
+Track B builds a calibration-driven model of Nighthawk r2 (ibm_phoenix) and uses it to
+reproduce the distance-3 surface-code memory of Kan et al. (PNNL, arXiv:2610.23840).
+Later it runs sweeps over codes, placements and weak qubits.
+What this notebook shows
+1. 
+Goal, notation and target numbers
+2. 
+Data: what we can and cannot access
+3. 
+Checking the simulation toolchain
+4. 
+Building a Nighthawk model in Qiskit
+5. 
+Open questions and next steps
+Everything here runs on a laptop, with no IBM account and no QPU.
+What we have done so far
+1. 
+Plan.
+ Wrote the track B plan: Qiskit for the device, targets from PNNL.
+2. 
+Access check.
+ Confirmed that our IBM account cannot see ibm_phoenix, and
+chose a synthetic-calibration fallback.
+3. 
+Data.
+ Collected PNNL Table I and durations, and per-qubit snapshots of FakeMiami
+and FakeBerlin.
+4. 
+Toolchain check.
+ textbook d = 3 memory decodes correctly; passed on our
+machine.
+5. 
+Nighthawk model.
+NighthawkR2
+ backend with r2 durations and PNNL medians;
+d = 3 round placed with zero SWAPs on all 96 placements; passed on our machine.
+AI disclaimer.
+ The plan, code and this notebook were prepared with help
+from Claude, an AI assistant. Numbers quoted from Kan et al.
+(arXiv:2610.23840) were human checked against the paper.
+import
+numpy
+as
+np
+import
+pandas
+as
+pd
+import
+matplotlib.pyplot
+as
+plt
+from
+matplotlib.patches
+import
+Rectangle
+import
+m0_check_environment
+as
+toolchain
+from
+nighthawk_r2
+import
+NighthawkR2
+,
+NUM_ROWS
+,
+NUM_COLS
+,
+DURATIONS
+,
+ROUND_N
+In [1]:
+track_b_progress_presentation about:srcdoc
+1 of 12
+03/12/2026, 22:56
+--- Page 2 ---
+from
+surface_code_d3
+import
+Placement
+,
+all_placements
+,
+physical_layout
+,
+roun
+import
+m1_check_backend
+as
+model_check
+plt
+.
+rcParams
+.
+update
+({
+"figure.dpi"
+:
+110
+,
+"font.size"
+:
+10
+})
+Notation
+A rotated surface code of distance $d$ stores one logical qubit in $d^2$ data qubits
+checked by $d^2 - 1$ measure qubits; d = 3 uses 17 qubits and corrects any single
+error. One 
+round
+ entangles each measure qubit with its neighbours through four CZ
+layers and reads it out. A check whose outcome changes between rounds is a 
+detection
+event
+; the decoder (PyMatching, minimum-weight perfect matching) pairs them to infer
+the errors.
+After $r$ rounds the 
+logical error probability
+ $\mathrm{LEP}(r)$ is the fraction of shots
+whose decoded result is wrong. Following PNNL, the error per round $\varepsilon$ and
+the suppression factor $\Lambda$ come from
+$$1 - 2\,\mathrm{LEP}(r) = A\,(1 - 2\varepsilon)^{r}, \qquad r \in \{3, 5, 9, 13\},$$
+$$\ln \varepsilon(d) = \alpha + \beta d, \qquad \Lambda = e^{-2\beta} \approx
+\frac{\varepsilon(d)}{\varepsilon(d+2)}.$$
+$A$ absorbs preparation and final readout errors. $\Lambda > 1$ means a larger code
+helps. A 
+placement
+ is the choice of which 17 physical qubits host the d = 3 patch.
+Target numbers (Kan et al., arXiv:2610.23840)
+Quantity
+Z memory
+X memory
+$\varepsilon$ at d = 3, optimized recipe
+0.526%
+0.523%
+$\varepsilon$ at d = 6 (other distance 3)
+0.244%
+0.220%
+$\Lambda$ over d = 3 to 6
+1.68
+1.85
+d = 3, long readout, fused reset, no echo
+0.82%
+1.67%
+d = 3, short readout, fused reset, no echo
+0.63%
+0.98%
+5-round LEP across 88 d = 3 placements
+3.4% to 17.2%
+6.0% to 39.8%
+First goal: the d = 3 rows. Stretch goal: $\Lambda$ and the spread over placements.
+Model architecture
+Layer
+Tool
+Holds
+1. Calibration
+CSV / pandas
+$T_1$, $T_2$, gate and readout
+track_b_progress_presentation about:srcdoc
+2 of 12
+03/12/2026, 22:56
+--- Page 3 ---
+Layer
+Tool
+Holds
+errors, durations
+2. Device
+Qiskit 
+Target
+ in
+NighthawkR2(BackendV2)
+coupling map, basis, error and
+duration per qubit and coupler
+3. Code
+circuits
+Stim
+surface and XZZX memories on any
+placement
+4. Noise
+pass over the Stim circuit
+depolarizing, readout flips, $T_1$/
+$T_2$ idles
+5. Decode
+and fit
+PyMatching, sinter
+$\mathrm{LEP}(r)$, $\varepsilon$,
+$\Lambda$
+Calibrated errors $r$ become Stim probabilities $p$ through $p_{\mathrm{1Q}} =
+2\,r_{\mathrm{1Q}}$ and $p_{\mathrm{CZ}} = \tfrac{4}{3}\,r_{\mathrm{CZ}}$. Qiskit Aer
+is only a cross-check.
+Data access: ibm_phoenix is not visible
+check_ibm_phoenix_access.ipynb
+ showed that our IBM account sees only
+ibm_fez, ibm_kingston and ibm_marrakesh (Heron, 156 qubits), not ibm_phoenix.
+Fallback.
+ We combine two public sources:
+• 
+How good the chip is:
+ PNNL Table I medians and ranges for ibm_phoenix (three
+run days), and PNNL's gate and readout durations.
+• 
+How quality varies across the grid:
+FakeMiami
+ and 
+FakeBerlin
+ in qiskit-ibm-
+runtime, snapshots of older Nighthawk chips with the same 12 × 10 grid.
+For now, every qubit and coupler gets the PNNL median; realistic qubit-to-qubit variation
+comes later. If a phoenix snapshot becomes available, it drops in through the same
+calibration file.
+track_b_progress_presentation about:srcdoc
+3 of 12
+03/12/2026, 22:56
+--- Page 4 ---
+table1
+=
+pd
+.
+read_csv
+(
+"data/pnnl_table1_ibm_phoenix.csv"
+)
+.
+set_index
+(
+"quantity
+table1
+[[
+"unit"
+,
+"day1_median"
+,
+"day1_min"
+,
+"day1_max"
+,
+"day3_median"
+]]
+unit
+day1_median
+day1_min
+day1_max
+day3_median
+quantity
+T1
+us
+190.00000
+66.00000
+310.0000
+181.00000
+T2
+us
+160.00000
+12.00000
+274.0000
+154.00000
+X_error
+1
+0.00019
+0.00012
+0.0025
+0.00021
+CZ_error
+1
+0.00140
+0.00087
+0.0160
+0.00160
+measure_error
+1
+0.00510
+0.00230
+0.0260
+0.00510
+measure_2_error
+1
+0.00440
+0.00070
+0.0870
+0.00420
+pd
+.
+read_csv
+(
+"data/pnnl_durations_ibm_phoenix.csv"
+)
+In [2]:
+Out[2]:
+In [3]:
+track_b_progress_presentation about:srcdoc
+4 of 12
+03/12/2026, 22:56
+--- Page 5 ---
+key
+item
+duration
+unit
+approximate
+source
+quote
+0
+cz
+CZ
+68
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+Native CZ
+gates
+lasted 68
+ns
+1
+1q
+1Q (X, sqrt
+X)
+40
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+sqrt X and
+X gates
+lasted 40
+ns. Rz
+rotations ...
+2
+measure
+measure
+1940
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+compared
+with 1.94
+us for the
+standard
+measure...
+3
+measure_2
+measure_2
+1140
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+measure_2
+... reads a
+qubit in
+1.14 us on
+this...
+4
+reset
+separate
+reset
+400
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+A separate
+reset
+added
+0.40 us
+5
+gate_block
+4 CZ
+layers + 1Q
+gates
+450
+ns
+yes
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+the four
+entangling
+layers and
+their
+associate...
+6
+round_long
+round,
+long
+readout
+2390
+ns
+yes
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+Rounds
+without
+reset or
+with fused
+reset
+laste...
+7
+round_short
+round,
+short
+readout
+1590
+ns
+yes
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+and 1.59
+us with the
+short
+readout
+The Nighthawk grid (FakeMiami snapshot)
+120 qubits on a 12 × 10 square grid, index $= 10 \times \mathrm{row} +
+\mathrm{column}$, 218 CZ couplers. Colour shows the snapshot's readout error per
+qubit; white lines are couplers, red ones are dead. These are older-chip numbers
+(readout about 1.8% against 0.51% on r2), so only the pattern is reused.
+from
+qiskit_ibm_runtime.fake_provider
+import
+FakeMiami
+Out[3]:
+In [4]:
+track_b_progress_presentation about:srcdoc
+5 of 12
+03/12/2026, 22:56
+--- Page 6 ---
+fake
+=
+FakeMiami
+()
+ft
+=
+fake
+.
+target
+readout
+=
+np
+.
+array
+([
+ft
+[
+"measure"
+][(
+q
+,)]
+.
+error
+for
+q
+in
+range
+(
+fake
+.
+num_qubits
+cz
+=
+{
+tuple
+(
+sorted
+(
+e
+)):
+p
+.
+error
+for
+e
+,
+p
+in
+ft
+[
+"cz"
+]
+.
+items
+()}
+fig
+,
+ax
+=
+plt
+.
+subplots
+(
+figsize
+=
+(
+5.2
+,
+6
+))
+im
+=
+ax
+.
+imshow
+(
+readout
+*
+100
+,
+cmap
+=
+"viridis"
+,
+origin
+=
+"upper"
+)
+for
+(
+a
+,
+b
+),
+err
+in
+cz
+.
+items
+():
+(
+r0
+,
+c0
+),
+(
+r1
+,
+c1
+)
+=
+grid_position
+(
+a
+),
+grid_position
+(
+b
+)
+dead
+=
+err
+is
+None
+or
+err
+>=
+0.5
+ax
+.
+plot
+([
+c0
+,
+c1
+],
+[
+r0
+,
+r1
+],
+color
+=
+"red"
+if
+dead
+else
+"white"
+,
+lw
+=
+3
+if
+dead
+else
+0.8
+,
+alpha
+=
+1
+if
+dead
+else
+0.5
+,
+zorder
+=
+2
+if
+dea
+ax
+.
+set_xticks
+(
+range
+(
+NUM_COLS
+));
+ax
+.
+set_yticks
+(
+range
+(
+NUM_ROWS
+))
+ax
+.
+set_xlabel
+(
+"Column"
+);
+ax
+.
+set_ylabel
+(
+"Row"
+)
+ax
+.
+set_title
+(
+"FakeMiami: readout error (colour), dead couplers (red)"
+)
+fig
+.
+colorbar
+(
+im
+,
+ax
+=
+ax
+,
+label
+=
+"Readout error (%)"
+,
+shrink
+=
+0.7
+)
+fig
+.
+tight_layout
+();
+plt
+.
+show
+()
+n_dead
+=
+sum
+(
+1
+for
+e
+in
+cz
+.
+values
+()
+if
+e
+is
+None
+or
+e
+>=
+0.5
+)
+print
+(
+f
+"
+{
+fake
+.
+num_qubits
+}
+ qubits, 
+{
+len
+(
+cz
+)
+}
+ couplers, 
+{
+n_dead
+}
+ dead; median 
+120 qubits, 218 couplers, 7 dead; median readout error 1.79%
+Checking the simulation toolchain
+track_b_progress_presentation about:srcdoc
+6 of 12
+03/12/2026, 22:56
+--- Page 7 ---
+Before modelling the chip, we check that the software works on a case where we already
+know the answer.
+1. 
+Same software for everyone.
+requirements.txt
+ pins every package version,
+so all of us get the same results.
+2. 
+A textbook code.
+ Stim generates a standard distance-3 surface-code memory:
+prepare the logical qubit in $|0\rangle$, measure the checks for 3 rounds, then read
+out. Stim can run (sample) this circuit many times; each run is a 
+shot
+.
+3. 
+Without noise.
+ No check should ever fire and the logical qubit should never flip. If
+one did, the circuit or the decoder would be wrong.
+4. 
+With a little noise.
+ We add a small error probability $p = 10^{-3}$ to every gate,
+reset and measurement. The decoder (PyMatching) looks at which checks fired and
+guesses which errors happened; we count the shots where its guess leaves the
+logical qubit flipped. The test passes if this happens in less than 1% of shots, which
+means error correction is doing its job.
+5. 
+The chip layout.
+ We load Qiskit's fake Nighthawk backend and confirm it has 120
+qubits and 218 couplers.
+toolchain
+.
+print_versions
+()
+noiseless_ok
+=
+toolchain
+.
+check_noiseless
+()
+errors
+,
+rate
+=
+toolchain
+.
+logical_error_rate
+(
+toolchain
+.
+surface_code_circuit
+(
+3
+print
+(
+f
+"p = 1e-3, d = 3, 3 rounds: 
+{
+errors
+}
+ logical errors in 100,000 shots 
+Python 3.12.0 on macOS-26.3.1-arm64-arm-64bit
+  qiskit               2.6.3
+  qiskit-ibm-runtime   0.52.1
+  qiskit-aer           0.18.4
+  stim                 1.16.0
+  pymatching           2.4.0
+  sinter               1.16.0
+  numpy                2.5.5
+  scipy                1.18.1
+  pandas               3.1.2
+  matplotlib           3.11.2
+Noiseless d = 3, 3 rounds: 0 shots with detection events, 0 logical flips in 
+1,000 shots -> PASS
+p = 1e-3, d = 3, 3 rounds: 77 logical errors in 100,000 shots (0.077%)
+Below threshold, a larger code helps
+Logical error per shot ($d$ rounds) against the physical error rate. The $d = 5$ curve
+falls below $d = 3$ for small $p$ and the curves cross near $p \approx 0.6\%$, the
+threshold of this simple noise model.
+p_values
+=
+np
+.
+geomspace
+(
+1e-3
+,
+1e-2
+,
+6
+)
+shots
+=
+50_000
+fig
+,
+ax
+=
+plt
+.
+subplots
+(
+figsize
+=
+(
+5.2
+,
+3.8
+))
+for
+d
+in
+(
+3
+,
+5
+):
+r
+=
+np
+.
+array
+([
+toolchain
+.
+logical_error_rate
+(
+toolchain
+.
+surface_code_circui
+In [5]:
+In [6]:
+track_b_progress_presentation about:srcdoc
+7 of 12
+03/12/2026, 22:56
+--- Page 8 ---
+ax
+.
+errorbar
+(
+p_values
+,
+np
+.
+where
+(
+r
+>
+0
+,
+r
+,
+np
+.
+nan
+),
+yerr
+=
+np
+.
+sqrt
+(
+r
+*
+(
+1
+-
+marker
+=
+"o"
+,
+capsize
+=
+3
+,
+label
+=
+f
+"d = 
+{
+d
+}
+"
+)
+ax
+.
+plot
+(
+p_values
+,
+p_values
+,
+"k--"
+,
+lw
+=
+0.8
+,
+label
+=
+"$p_L = p$"
+)
+ax
+.
+set
+(
+xscale
+=
+"log"
+,
+yscale
+=
+"log"
+,
+xlabel
+=
+"Physical error rate $p$"
+,
+ylabel
+=
+"Logical error rate per shot"
+,
+title
+=
+"Rotated surface-code mem
+ax
+.
+grid
+(
+True
+,
+which
+=
+"both"
+,
+alpha
+=
+0.3
+);
+ax
+.
+legend
+()
+fig
+.
+tight_layout
+();
+plt
+.
+show
+()
+track_b_progress_presentation about:srcdoc
+8 of 12
+03/12/2026, 22:56
+--- Page 9 ---
+Building a Nighthawk model in Qiskit
+Qiskit describes a chip with a 
+Target
+: the list of qubits, which pairs of qubits can do a
+two-qubit gate, the native gates, and the duration and error rate of each gate on each
+qubit or pair. We built our own target, wrapped in a backend called 
+NighthawkR2
+, in
+three steps.
+1. 
+Connectivity.
+ We copy the coupling map (which qubits are connected) from
+Qiskit's 
+FakeMiami
+, which has the same 12 × 10 grid. Its calibration numbers
+come from an older chip, so we throw them away.
+2. 
+Native gates.
+ CZ between neighbours; single-qubit gates $\sqrt{X}$, $X$ and
+$R_z$; two readouts, the standard 
+measure
+ and the faster 
+measure_2
+; and
+reset.
+3. 
+Numbers from the paper.
+ Durations from Methods A, and error rates, $T_1$ and
+$T_2$ from Table I. For now every qubit and coupler gets the same value, the
+median (day 1 by default).
+The cell below checks that every qubit and coupler carries exactly those values.
+backend
+=
+NighthawkR2
+(
+day
+=
+1
+)
+backend_ok
+=
+model_check
+.
+check_backend
+(
+backend
+)
+Backend nighthawk_r2_uniform: 120 qubits, 218 couplers, basis ['cz', 'delay'
+, 'id', 'measure', 'measure_2', 'reset', 'rz', 'sx', 'x']
+  PNNL day 1 medians: T1 190 us, T2 160 us, X 1.90e-04, CZ 1.40e-03, measure 
+5.10e-03, measure_2 4.40e-03
+  durations (ns): cz 68, sx 40, x 40, id 40, rz 0, measure 1940, measure_2 1
+140, reset 400
+  uniform on every qubit and coupler: True -> PASS
+A d = 3 patch on the grid
+To run a distance-3 code we need 17 qubits arranged so that each measure qubit is
+directly connected to the data qubits it checks.
+Stim's rotated code lives on a diagonal lattice. Rotating by 45 degrees,
+$$u = \tfrac{1}{2}(x + y), \qquad v = \tfrac{1}{2}(y - x),$$
+turns diagonal neighbours into grid neighbours, so the 17 qubits fill a 5 × 5 block. A
+corner and an orientation give $8 \times 6 \times 2 = 96$ placements.
+placement
+=
+Placement
+(
+row
+=
+4
+,
+col
+=
+3
+,
+orientation
+=
+0
+)
+layout
+=
+physical_layout
+(
+placement
+)
+qc
+,
+order
+=
+round_circuit
+(
+"long"
+,
+"fused"
+)
+measured
+=
+{
+order
+[
+i
+]
+for
+i
+in
+range
+(
+qc
+.
+num_qubits
+)
+if
+any
+(
+inst
+.
+operation
+.
+name
+in
+(
+"measure"
+,
+"measure_2"
+)
+and
+qc
+.
+fi
+for
+inst
+in
+qc
+.
+data
+)}
+In [7]:
+In [8]:
+track_b_progress_presentation about:srcdoc
+9 of 12
+03/12/2026, 22:56
+--- Page 10 ---
+fig
+,
+ax
+=
+plt
+.
+subplots
+(
+figsize
+=
+(
+4.6
+,
+5.4
+))
+for
+a
+,
+b
+in
+{
+tuple
+(
+sorted
+(
+e
+))
+for
+e
+in
+backend
+.
+coupling_map
+.
+get_edges
+()}:
+(
+r0
+,
+c0
+),
+(
+r1
+,
+c1
+)
+=
+grid_position
+(
+a
+),
+grid_position
+(
+b
+)
+ax
+.
+plot
+([
+c0
+,
+c1
+],
+[
+r0
+,
+r1
+],
+color
+=
+"0.85"
+,
+lw
+=
+1
+,
+zorder
+=
+0
+)
+rows
+,
+cols
+=
+zip
+(
+*
+[
+grid_position
+(
+q
+)
+for
+q
+in
+range
+(
+NUM_ROWS
+*
+NUM_COLS
+)])
+ax
+.
+scatter
+(
+cols
+,
+rows
+,
+s
+=
+25
+,
+color
+=
+"0.75"
+,
+zorder
+=
+1
+)
+for
+stim_q
+,
+phys
+in
+layout
+.
+items
+():
+r
+,
+c
+=
+grid_position
+(
+phys
+)
+is_measure
+=
+stim_q
+in
+measured
+ax
+.
+scatter
+(
+c
+,
+r
+,
+s
+=
+140
+,
+zorder
+=
+2
+,
+color
+=
+"tab:orange"
+if
+is_measure
+else
+label
+=
+"measure qubit"
+if
+is_measure
+else
+"data qubit"
+)
+ax
+.
+text
+(
+c
+,
+r
+,
+str
+(
+phys
+),
+ha
+=
+"center"
+,
+va
+=
+"center"
+,
+fontsize
+=
+6
+,
+color
+=
+"wh
+ax
+.
+add_patch
+(
+Rectangle
+((
+placement
+.
+col
+-
+0.5
+,
+placement
+.
+row
+-
+0.5
+),
+5
+,
+5
+,
+fil
+handles
+,
+labels
+=
+ax
+.
+get_legend_handles_labels
+()
+ax
+.
+legend
+(
+dict
+(
+zip
+(
+labels
+,
+handles
+))
+.
+values
+(),
+dict
+(
+zip
+(
+labels
+,
+handles
+))
+.
+ke
+ax
+.
+set
+(
+xticks
+=
+range
+(
+NUM_COLS
+),
+yticks
+=
+range
+(
+NUM_ROWS
+),
+xlabel
+=
+"Column"
+,
+ylab
+title
+=
+"d = 3 placement (row 4, col 3)"
+)
+ax
+.
+invert_yaxis
+();
+ax
+.
+set_aspect
+(
+"equal"
+);
+fig
+.
+tight_layout
+();
+plt
+.
+show
+()
+track_b_progress_presentation about:srcdoc
+10 of 12
+03/12/2026, 22:56
+--- Page 11 ---
+Zero SWAPs and the length of a round
+Why SWAPs matter.
+ If a gate needs two qubits that are not neighbours, the compiler
+(Qiskit's transpiler) inserts SWAP gates to bring them together. SWAPs cost time and
+add errors, so a good placement needs none.
+What we check.
+1. 
+Compile one round of the code onto the placement. It should come out with the
+same 24 two-qubit gates it went in with, no SWAPs, and no qubit moved to a
+different place.
+2. 
+Repeat this for all 96 possible placements of the patch on the grid.
+3. 
+Ask Qiskit to schedule the round, using the gate durations of the model, and
+compare its length with the paper's: 2.39 µs with the standard readout and 1.59 µs
+with the short readout and fused reset. Most of a round is readout. We accept a
+difference of up to one single-qubit gate (40 ns).
+placement_ok
+=
+model_check
+.
+check_placement
+(
+backend
+,
+placement
+)
+all_ok
+=
+model_check
+.
+check_all_placements
+(
+backend
+)
+durations_ok
+=
+model_check
+.
+check_round_durations
+(
+backend
+,
+placement
+)
+Placement row 4, col 3, orientation 0: physical qubits [44, 45, 54, 55, 56, 
+57, 63, 64, 65, 66, 67, 73, 74, 75, 76, 85, 86]
+  grid rows 4 to 8, cols 3 to 7
+  24 CNOTs in, 24 CZs out, no SWAPs and no permutation: True -> PASS
+All placements: 96 of 96 need zero SWAPs -> PASS
+Round, long readout, fused reset: 2372 ns (gates 432 + readout 1940); PNNL 2
+390 ns (gates 450 + readout 1940); difference -18 ns -> PASS
+Round, short readout, fused reset: 1572 ns (gates 432 + readout 1140); PNNL 
+1590 ns (gates 450 + readout 1140); difference -18 ns -> PASS
+  (for reference, long readout with a separate reset: 2772 ns)
+Result.
+ Every one of the 96 placements routes with zero SWAPs. Our rounds are 18 ns
+shorter than PNNL's: our gate block is 4 CZ + 4 $\sqrt{X}$ layers (432 ns) against their
+450 ns.
+Open questions
+• 
+Gate block, 432 ns against 450 ns.
+ Buffers between pulses, or an extra layer in
+PNNL's native schedule? Revisit when we build our own CZ schedule.
+• 
+Reset error.
+ PNNL lists none; we use the long-readout error ("the same flip after
+reset").
+• 
+Which placement PNNL used.
+ Fig. 1a shows it, but the qubit indices are not listed.
+• 
+Meaning of the reported CZ error.
+ Isolated and full-layer errors differ about
+twofold; we will run both.
+• 
+Decoder gap.
+ PNNL's headline numbers use maximum-likelihood decoding; MWPM
+In [9]:
+track_b_progress_presentation about:srcdoc
+11 of 12
+03/12/2026, 22:56
+--- Page 12 ---
+will read somewhat higher.
+Next steps
+1. 
+Write our own d = 3 circuit in Stim using the chip's native gates (with track A).
+2. 
+Add noise to it from the model's error rates and durations.
+3. 
+Reproduce PNNL's d = 3 error per round (about 0.52%).
+4. 
+Give each qubit its own values, to model a realistic, uneven chip.
+5. 
+Sweeps: other codes (XZZX), weak qubits and larger distances.
+ 
+In [ ]:
+track_b_progress_presentation about:srcdoc
+12 of 12
+03/12/2026, 22:56
+=========================================
+FILE: QAMP2026_QEC_IBM_Quantum_Hardware.pptx
+
+
+```
+
+```python
+import pypdf
+import pandas as pd
+import numpy as np
+
+reader = pypdf.PdfReader("track_b_progress_presentation (1).pdf")
+print("Track B PDF pages:", len(reader.pages))
+for i, page in enumerate(reader.pages):
+    print(f"=== Track B Page {i+1} ===")
+    print(page.extract_text())
+
+for csv_name in ["ibm_phoenix_calibrations_2026-12-08T16_18_42Z.csv", "ibm_chicago_calibrations_2026-12-08T18_10_42Z.csv"]:
+    df = pd.read_csv(csv_name)
+    print("=========================================")
+    print("CSV:", csv_name, df.shape)
+    for col in df.columns:
+        s = df[col]
+        if pd.api.types.is_numeric_dtype(s):
+            print(f"  {col}: n={s.notna().sum()}/{len(s)}, mean={s.mean():.6g}, median={s.median():.6g}, std={s.std():.6g}, min={s.min():.6g}, max={s.max():.6g}")
+        else:
+            print(f"  {col}: n={s.notna().sum()}/{len(s)}, unique={s.nunique()}, sample={list(s.dropna().unique()[:3])}")
+
+    # Parse CZ error values to get stats across couplers
+    cz_vals = []
+    for val in df["CZ error"].dropna():
+        for part in str(val).split(";"):
+            if ":" in part:
+                _, v = part.split(":", 1)
+                try:
+                    cz_vals.append(float(v))
+                except ValueError:
+                    pass
+    if cz_vals:
+        arr = np.array(cz_vals)
+        print(f"  Parsed CZ error entries: count={len(arr)}, mean={arr.mean():.6g}, median={np.median(arr):.6g}, std={arr.std():.6g}, min={arr.min():.6g}, max={arr.max():.6g}")
+
+
+```
+
+```text
+Track B PDF pages: 12
+=== Track B Page 1 ===
+Track B: a minimal model of IBM Nighthawk
+for surface-code memory
+QAMP 2026, "Scaling the surface code on IBM Nighthawk"
+Track B builds a calibration-driven model of Nighthawk r2 (ibm_phoenix) and uses it to
+reproduce the distance-3 surface-code memory of Kan et al. (PNNL, arXiv:2610.23840).
+Later it runs sweeps over codes, placements and weak qubits.
+What this notebook shows
+1. 
+Goal, notation and target numbers
+2. 
+Data: what we can and cannot access
+3. 
+Checking the simulation toolchain
+4. 
+Building a Nighthawk model in Qiskit
+5. 
+Open questions and next steps
+Everything here runs on a laptop, with no IBM account and no QPU.
+What we have done so far
+1. 
+Plan.
+ Wrote the track B plan: Qiskit for the device, targets from PNNL.
+2. 
+Access check.
+ Confirmed that our IBM account cannot see ibm_phoenix, and
+chose a synthetic-calibration fallback.
+3. 
+Data.
+ Collected PNNL Table I and durations, and per-qubit snapshots of FakeMiami
+and FakeBerlin.
+4. 
+Toolchain check.
+ textbook d = 3 memory decodes correctly; passed on our
+machine.
+5. 
+Nighthawk model.
+NighthawkR2
+ backend with r2 durations and PNNL medians;
+d = 3 round placed with zero SWAPs on all 96 placements; passed on our machine.
+AI disclaimer.
+ The plan, code and this notebook were prepared with help
+from Claude, an AI assistant. Numbers quoted from Kan et al.
+(arXiv:2610.23840) were human checked against the paper.
+import
+numpy
+as
+np
+import
+pandas
+as
+pd
+import
+matplotlib.pyplot
+as
+plt
+from
+matplotlib.patches
+import
+Rectangle
+import
+m0_check_environment
+as
+toolchain
+from
+nighthawk_r2
+import
+NighthawkR2
+,
+NUM_ROWS
+,
+NUM_COLS
+,
+DURATIONS
+,
+ROUND_N
+In [1]:
+track_b_progress_presentation about:srcdoc
+1 of 12
+03/12/2026, 22:56
+=== Track B Page 2 ===
+from
+surface_code_d3
+import
+Placement
+,
+all_placements
+,
+physical_layout
+,
+roun
+import
+m1_check_backend
+as
+model_check
+plt
+.
+rcParams
+.
+update
+({
+"figure.dpi"
+:
+110
+,
+"font.size"
+:
+10
+})
+Notation
+A rotated surface code of distance $d$ stores one logical qubit in $d^2$ data qubits
+checked by $d^2 - 1$ measure qubits; d = 3 uses 17 qubits and corrects any single
+error. One 
+round
+ entangles each measure qubit with its neighbours through four CZ
+layers and reads it out. A check whose outcome changes between rounds is a 
+detection
+event
+; the decoder (PyMatching, minimum-weight perfect matching) pairs them to infer
+the errors.
+After $r$ rounds the 
+logical error probability
+ $\mathrm{LEP}(r)$ is the fraction of shots
+whose decoded result is wrong. Following PNNL, the error per round $\varepsilon$ and
+the suppression factor $\Lambda$ come from
+$$1 - 2\,\mathrm{LEP}(r) = A\,(1 - 2\varepsilon)^{r}, \qquad r \in \{3, 5, 9, 13\},$$
+$$\ln \varepsilon(d) = \alpha + \beta d, \qquad \Lambda = e^{-2\beta} \approx
+\frac{\varepsilon(d)}{\varepsilon(d+2)}.$$
+$A$ absorbs preparation and final readout errors. $\Lambda > 1$ means a larger code
+helps. A 
+placement
+ is the choice of which 17 physical qubits host the d = 3 patch.
+Target numbers (Kan et al., arXiv:2610.23840)
+Quantity
+Z memory
+X memory
+$\varepsilon$ at d = 3, optimized recipe
+0.526%
+0.523%
+$\varepsilon$ at d = 6 (other distance 3)
+0.244%
+0.220%
+$\Lambda$ over d = 3 to 6
+1.68
+1.85
+d = 3, long readout, fused reset, no echo
+0.82%
+1.67%
+d = 3, short readout, fused reset, no echo
+0.63%
+0.98%
+5-round LEP across 88 d = 3 placements
+3.4% to 17.2%
+6.0% to 39.8%
+First goal: the d = 3 rows. Stretch goal: $\Lambda$ and the spread over placements.
+Model architecture
+Layer
+Tool
+Holds
+1. Calibration
+CSV / pandas
+$T_1$, $T_2$, gate and readout
+track_b_progress_presentation about:srcdoc
+2 of 12
+03/12/2026, 22:56
+=== Track B Page 3 ===
+Layer
+Tool
+Holds
+errors, durations
+2. Device
+Qiskit 
+Target
+ in
+NighthawkR2(BackendV2)
+coupling map, basis, error and
+duration per qubit and coupler
+3. Code
+circuits
+Stim
+surface and XZZX memories on any
+placement
+4. Noise
+pass over the Stim circuit
+depolarizing, readout flips, $T_1$/
+$T_2$ idles
+5. Decode
+and fit
+PyMatching, sinter
+$\mathrm{LEP}(r)$, $\varepsilon$,
+$\Lambda$
+Calibrated errors $r$ become Stim probabilities $p$ through $p_{\mathrm{1Q}} =
+2\,r_{\mathrm{1Q}}$ and $p_{\mathrm{CZ}} = \tfrac{4}{3}\,r_{\mathrm{CZ}}$. Qiskit Aer
+is only a cross-check.
+Data access: ibm_phoenix is not visible
+check_ibm_phoenix_access.ipynb
+ showed that our IBM account sees only
+ibm_fez, ibm_kingston and ibm_marrakesh (Heron, 156 qubits), not ibm_phoenix.
+Fallback.
+ We combine two public sources:
+• 
+How good the chip is:
+ PNNL Table I medians and ranges for ibm_phoenix (three
+run days), and PNNL's gate and readout durations.
+• 
+How quality varies across the grid:
+FakeMiami
+ and 
+FakeBerlin
+ in qiskit-ibm-
+runtime, snapshots of older Nighthawk chips with the same 12 × 10 grid.
+For now, every qubit and coupler gets the PNNL median; realistic qubit-to-qubit variation
+comes later. If a phoenix snapshot becomes available, it drops in through the same
+calibration file.
+track_b_progress_presentation about:srcdoc
+3 of 12
+03/12/2026, 22:56
+=== Track B Page 4 ===
+table1
+=
+pd
+.
+read_csv
+(
+"data/pnnl_table1_ibm_phoenix.csv"
+)
+.
+set_index
+(
+"quantity
+table1
+[[
+"unit"
+,
+"day1_median"
+,
+"day1_min"
+,
+"day1_max"
+,
+"day3_median"
+]]
+unit
+day1_median
+day1_min
+day1_max
+day3_median
+quantity
+T1
+us
+190.00000
+66.00000
+310.0000
+181.00000
+T2
+us
+160.00000
+12.00000
+274.0000
+154.00000
+X_error
+1
+0.00019
+0.00012
+0.0025
+0.00021
+CZ_error
+1
+0.00140
+0.00087
+0.0160
+0.00160
+measure_error
+1
+0.00510
+0.00230
+0.0260
+0.00510
+measure_2_error
+1
+0.00440
+0.00070
+0.0870
+0.00420
+pd
+.
+read_csv
+(
+"data/pnnl_durations_ibm_phoenix.csv"
+)
+In [2]:
+Out[2]:
+In [3]:
+track_b_progress_presentation about:srcdoc
+4 of 12
+03/12/2026, 22:56
+=== Track B Page 5 ===
+key
+item
+duration
+unit
+approximate
+source
+quote
+0
+cz
+CZ
+68
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+Native CZ
+gates
+lasted 68
+ns
+1
+1q
+1Q (X, sqrt
+X)
+40
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+sqrt X and
+X gates
+lasted 40
+ns. Rz
+rotations ...
+2
+measure
+measure
+1940
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+compared
+with 1.94
+us for the
+standard
+measure...
+3
+measure_2
+measure_2
+1140
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+measure_2
+... reads a
+qubit in
+1.14 us on
+this...
+4
+reset
+separate
+reset
+400
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+A separate
+reset
+added
+0.40 us
+5
+gate_block
+4 CZ
+layers + 1Q
+gates
+450
+ns
+yes
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+the four
+entangling
+layers and
+their
+associate...
+6
+round_long
+round,
+long
+readout
+2390
+ns
+yes
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+Rounds
+without
+reset or
+with fused
+reset
+laste...
+7
+round_short
+round,
+short
+readout
+1590
+ns
+yes
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+and 1.59
+us with the
+short
+readout
+The Nighthawk grid (FakeMiami snapshot)
+120 qubits on a 12 × 10 square grid, index $= 10 \times \mathrm{row} +
+\mathrm{column}$, 218 CZ couplers. Colour shows the snapshot's readout error per
+qubit; white lines are couplers, red ones are dead. These are older-chip numbers
+(readout about 1.8% against 0.51% on r2), so only the pattern is reused.
+from
+qiskit_ibm_runtime.fake_provider
+import
+FakeMiami
+Out[3]:
+In [4]:
+track_b_progress_presentation about:srcdoc
+5 of 12
+03/12/2026, 22:56
+=== Track B Page 6 ===
+fake
+=
+FakeMiami
+()
+ft
+=
+fake
+.
+target
+readout
+=
+np
+.
+array
+([
+ft
+[
+"measure"
+][(
+q
+,)]
+.
+error
+for
+q
+in
+range
+(
+fake
+.
+num_qubits
+cz
+=
+{
+tuple
+(
+sorted
+(
+e
+)):
+p
+.
+error
+for
+e
+,
+p
+in
+ft
+[
+"cz"
+]
+.
+items
+()}
+fig
+,
+ax
+=
+plt
+.
+subplots
+(
+figsize
+=
+(
+5.2
+,
+6
+))
+im
+=
+ax
+.
+imshow
+(
+readout
+*
+100
+,
+cmap
+=
+"viridis"
+,
+origin
+=
+"upper"
+)
+for
+(
+a
+,
+b
+),
+err
+in
+cz
+.
+items
+():
+(
+r0
+,
+c0
+),
+(
+r1
+,
+c1
+)
+=
+grid_position
+(
+a
+),
+grid_position
+(
+b
+)
+dead
+=
+err
+is
+None
+or
+err
+>=
+0.5
+ax
+.
+plot
+([
+c0
+,
+c1
+],
+[
+r0
+,
+r1
+],
+color
+=
+"red"
+if
+dead
+else
+"white"
+,
+lw
+=
+3
+if
+dead
+else
+0.8
+,
+alpha
+=
+1
+if
+dead
+else
+0.5
+,
+zorder
+=
+2
+if
+dea
+ax
+.
+set_xticks
+(
+range
+(
+NUM_COLS
+));
+ax
+.
+set_yticks
+(
+range
+(
+NUM_ROWS
+))
+ax
+.
+set_xlabel
+(
+"Column"
+);
+ax
+.
+set_ylabel
+(
+"Row"
+)
+ax
+.
+set_title
+(
+"FakeMiami: readout error (colour), dead couplers (red)"
+)
+fig
+.
+colorbar
+(
+im
+,
+ax
+=
+ax
+,
+label
+=
+"Readout error (%)"
+,
+shrink
+=
+0.7
+)
+fig
+.
+tight_layout
+();
+plt
+.
+show
+()
+n_dead
+=
+sum
+(
+1
+for
+e
+in
+cz
+.
+values
+()
+if
+e
+is
+None
+or
+e
+>=
+0.5
+)
+print
+(
+f
+"
+{
+fake
+.
+num_qubits
+}
+ qubits, 
+{
+len
+(
+cz
+)
+}
+ couplers, 
+{
+n_dead
+}
+ dead; median 
+120 qubits, 218 couplers, 7 dead; median readout error 1.79%
+Checking the simulation toolchain
+track_b_progress_presentation about:srcdoc
+6 of 12
+03/12/2026, 22:56
+=== Track B Page 7 ===
+Before modelling the chip, we check that the software works on a case where we already
+know the answer.
+1. 
+Same software for everyone.
+requirements.txt
+ pins every package version,
+so all of us get the same results.
+2. 
+A textbook code.
+ Stim generates a standard distance-3 surface-code memory:
+prepare the logical qubit in $|0\rangle$, measure the checks for 3 rounds, then read
+out. Stim can run (sample) this circuit many times; each run is a 
+shot
+.
+3. 
+Without noise.
+ No check should ever fire and the logical qubit should never flip. If
+one did, the circuit or the decoder would be wrong.
+4. 
+With a little noise.
+ We add a small error probability $p = 10^{-3}$ to every gate,
+reset and measurement. The decoder (PyMatching) looks at which checks fired and
+guesses which errors happened; we count the shots where its guess leaves the
+logical qubit flipped. The test passes if this happens in less than 1% of shots, which
+means error correction is doing its job.
+5. 
+The chip layout.
+ We load Qiskit's fake Nighthawk backend and confirm it has 120
+qubits and 218 couplers.
+toolchain
+.
+print_versions
+()
+noiseless_ok
+=
+toolchain
+.
+check_noiseless
+()
+errors
+,
+rate
+=
+toolchain
+.
+logical_error_rate
+(
+toolchain
+.
+surface_code_circuit
+(
+3
+print
+(
+f
+"p = 1e-3, d = 3, 3 rounds: 
+{
+errors
+}
+ logical errors in 100,000 shots 
+Python 3.12.0 on macOS-26.3.1-arm64-arm-64bit
+  qiskit               2.6.3
+  qiskit-ibm-runtime   0.52.1
+  qiskit-aer           0.18.4
+  stim                 1.16.0
+  pymatching           2.4.0
+  sinter               1.16.0
+  numpy                2.5.5
+  scipy                1.18.1
+  pandas               3.1.2
+  matplotlib           3.11.2
+Noiseless d = 3, 3 rounds: 0 shots with detection events, 0 logical flips in 
+1,000 shots -> PASS
+p = 1e-3, d = 3, 3 rounds: 77 logical errors in 100,000 shots (0.077%)
+Below threshold, a larger code helps
+Logical error per shot ($d$ rounds) against the physical error rate. The $d = 5$ curve
+falls below $d = 3$ for small $p$ and the curves cross near $p \approx 0.6\%$, the
+threshold of this simple noise model.
+p_values
+=
+np
+.
+geomspace
+(
+1e-3
+,
+1e-2
+,
+6
+)
+shots
+=
+50_000
+fig
+,
+ax
+=
+plt
+.
+subplots
+(
+figsize
+=
+(
+5.2
+,
+3.8
+))
+for
+d
+in
+(
+3
+,
+5
+):
+r
+=
+np
+.
+array
+([
+toolchain
+.
+logical_error_rate
+(
+toolchain
+.
+surface_code_circui
+In [5]:
+In [6]:
+track_b_progress_presentation about:srcdoc
+7 of 12
+03/12/2026, 22:56
+=== Track B Page 8 ===
+ax
+.
+errorbar
+(
+p_values
+,
+np
+.
+where
+(
+r
+>
+0
+,
+r
+,
+np
+.
+nan
+),
+yerr
+=
+np
+.
+sqrt
+(
+r
+*
+(
+1
+-
+marker
+=
+"o"
+,
+capsize
+=
+3
+,
+label
+=
+f
+"d = 
+{
+d
+}
+"
+)
+ax
+.
+plot
+(
+p_values
+,
+p_values
+,
+"k--"
+,
+lw
+=
+0.8
+,
+label
+=
+"$p_L = p$"
+)
+ax
+.
+set
+(
+xscale
+=
+"log"
+,
+yscale
+=
+"log"
+,
+xlabel
+=
+"Physical error rate $p$"
+,
+ylabel
+=
+"Logical error rate per shot"
+,
+title
+=
+"Rotated surface-code mem
+ax
+.
+grid
+(
+True
+,
+which
+=
+"both"
+,
+alpha
+=
+0.3
+);
+ax
+.
+legend
+()
+fig
+.
+tight_layout
+();
+plt
+.
+show
+()
+track_b_progress_presentation about:srcdoc
+8 of 12
+03/12/2026, 22:56
+=== Track B Page 9 ===
+Building a Nighthawk model in Qiskit
+Qiskit describes a chip with a 
+Target
+: the list of qubits, which pairs of qubits can do a
+two-qubit gate, the native gates, and the duration and error rate of each gate on each
+qubit or pair. We built our own target, wrapped in a backend called 
+NighthawkR2
+, in
+three steps.
+1. 
+Connectivity.
+ We copy the coupling map (which qubits are connected) from
+Qiskit's 
+FakeMiami
+, which has the same 12 × 10 grid. Its calibration numbers
+come from an older chip, so we throw them away.
+2. 
+Native gates.
+ CZ between neighbours; single-qubit gates $\sqrt{X}$, $X$ and
+$R_z$; two readouts, the standard 
+measure
+ and the faster 
+measure_2
+; and
+reset.
+3. 
+Numbers from the paper.
+ Durations from Methods A, and error rates, $T_1$ and
+$T_2$ from Table I. For now every qubit and coupler gets the same value, the
+median (day 1 by default).
+The cell below checks that every qubit and coupler carries exactly those values.
+backend
+=
+NighthawkR2
+(
+day
+=
+1
+)
+backend_ok
+=
+model_check
+.
+check_backend
+(
+backend
+)
+Backend nighthawk_r2_uniform: 120 qubits, 218 couplers, basis ['cz', 'delay'
+, 'id', 'measure', 'measure_2', 'reset', 'rz', 'sx', 'x']
+  PNNL day 1 medians: T1 190 us, T2 160 us, X 1.90e-04, CZ 1.40e-03, measure 
+5.10e-03, measure_2 4.40e-03
+  durations (ns): cz 68, sx 40, x 40, id 40, rz 0, measure 1940, measure_2 1
+140, reset 400
+  uniform on every qubit and coupler: True -> PASS
+A d = 3 patch on the grid
+To run a distance-3 code we need 17 qubits arranged so that each measure qubit is
+directly connected to the data qubits it checks.
+Stim's rotated code lives on a diagonal lattice. Rotating by 45 degrees,
+$$u = \tfrac{1}{2}(x + y), \qquad v = \tfrac{1}{2}(y - x),$$
+turns diagonal neighbours into grid neighbours, so the 17 qubits fill a 5 × 5 block. A
+corner and an orientation give $8 \times 6 \times 2 = 96$ placements.
+placement
+=
+Placement
+(
+row
+=
+4
+,
+col
+=
+3
+,
+orientation
+=
+0
+)
+layout
+=
+physical_layout
+(
+placement
+)
+qc
+,
+order
+=
+round_circuit
+(
+"long"
+,
+"fused"
+)
+measured
+=
+{
+order
+[
+i
+]
+for
+i
+in
+range
+(
+qc
+.
+num_qubits
+)
+if
+any
+(
+inst
+.
+operation
+.
+name
+in
+(
+"measure"
+,
+"measure_2"
+)
+and
+qc
+.
+fi
+for
+inst
+in
+qc
+.
+data
+)}
+In [7]:
+In [8]:
+track_b_progress_presentation about:srcdoc
+9 of 12
+03/12/2026, 22:56
+=== Track B Page 10 ===
+fig
+,
+ax
+=
+plt
+.
+subplots
+(
+figsize
+=
+(
+4.6
+,
+5.4
+))
+for
+a
+,
+b
+in
+{
+tuple
+(
+sorted
+(
+e
+))
+for
+e
+in
+backend
+.
+coupling_map
+.
+get_edges
+()}:
+(
+r0
+,
+c0
+),
+(
+r1
+,
+c1
+)
+=
+grid_position
+(
+a
+),
+grid_position
+(
+b
+)
+ax
+.
+plot
+([
+c0
+,
+c1
+],
+[
+r0
+,
+r1
+],
+color
+=
+"0.85"
+,
+lw
+=
+1
+,
+zorder
+=
+0
+)
+rows
+,
+cols
+=
+zip
+(
+*
+[
+grid_position
+(
+q
+)
+for
+q
+in
+range
+(
+NUM_ROWS
+*
+NUM_COLS
+)])
+ax
+.
+scatter
+(
+cols
+,
+rows
+,
+s
+=
+25
+,
+color
+=
+"0.75"
+,
+zorder
+=
+1
+)
+for
+stim_q
+,
+phys
+in
+layout
+.
+items
+():
+r
+,
+c
+=
+grid_position
+(
+phys
+)
+is_measure
+=
+stim_q
+in
+measured
+ax
+.
+scatter
+(
+c
+,
+r
+,
+s
+=
+140
+,
+zorder
+=
+2
+,
+color
+=
+"tab:orange"
+if
+is_measure
+else
+label
+=
+"measure qubit"
+if
+is_measure
+else
+"data qubit"
+)
+ax
+.
+text
+(
+c
+,
+r
+,
+str
+(
+phys
+),
+ha
+=
+"center"
+,
+va
+=
+"center"
+,
+fontsize
+=
+6
+,
+color
+=
+"wh
+ax
+.
+add_patch
+(
+Rectangle
+((
+placement
+.
+col
+-
+0.5
+,
+placement
+.
+row
+-
+0.5
+),
+5
+,
+5
+,
+fil
+handles
+,
+labels
+=
+ax
+.
+get_legend_handles_labels
+()
+ax
+.
+legend
+(
+dict
+(
+zip
+(
+labels
+,
+handles
+))
+.
+values
+(),
+dict
+(
+zip
+(
+labels
+,
+handles
+))
+.
+ke
+ax
+.
+set
+(
+xticks
+=
+range
+(
+NUM_COLS
+),
+yticks
+=
+range
+(
+NUM_ROWS
+),
+xlabel
+=
+"Column"
+,
+ylab
+title
+=
+"d = 3 placement (row 4, col 3)"
+)
+ax
+.
+invert_yaxis
+();
+ax
+.
+set_aspect
+(
+"equal"
+);
+fig
+.
+tight_layout
+();
+plt
+.
+show
+()
+track_b_progress_presentation about:srcdoc
+10 of 12
+03/12/2026, 22:56
+=== Track B Page 11 ===
+Zero SWAPs and the length of a round
+Why SWAPs matter.
+ If a gate needs two qubits that are not neighbours, the compiler
+(Qiskit's transpiler) inserts SWAP gates to bring them together. SWAPs cost time and
+add errors, so a good placement needs none.
+What we check.
+1. 
+Compile one round of the code onto the placement. It should come out with the
+same 24 two-qubit gates it went in with, no SWAPs, and no qubit moved to a
+different place.
+2. 
+Repeat this for all 96 possible placements of the patch on the grid.
+3. 
+Ask Qiskit to schedule the round, using the gate durations of the model, and
+compare its length with the paper's: 2.39 µs with the standard readout and 1.59 µs
+with the short readout and fused reset. Most of a round is readout. We accept a
+difference of up to one single-qubit gate (40 ns).
+placement_ok
+=
+model_check
+.
+check_placement
+(
+backend
+,
+placement
+)
+all_ok
+=
+model_check
+.
+check_all_placements
+(
+backend
+)
+durations_ok
+=
+model_check
+.
+check_round_durations
+(
+backend
+,
+placement
+)
+Placement row 4, col 3, orientation 0: physical qubits [44, 45, 54, 55, 56, 
+57, 63, 64, 65, 66, 67, 73, 74, 75, 76, 85, 86]
+  grid rows 4 to 8, cols 3 to 7
+  24 CNOTs in, 24 CZs out, no SWAPs and no permutation: True -> PASS
+All placements: 96 of 96 need zero SWAPs -> PASS
+Round, long readout, fused reset: 2372 ns (gates 432 + readout 1940); PNNL 2
+390 ns (gates 450 + readout 1940); difference -18 ns -> PASS
+Round, short readout, fused reset: 1572 ns (gates 432 + readout 1140); PNNL 
+1590 ns (gates 450 + readout 1140); difference -18 ns -> PASS
+  (for reference, long readout with a separate reset: 2772 ns)
+Result.
+ Every one of the 96 placements routes with zero SWAPs. Our rounds are 18 ns
+shorter than PNNL's: our gate block is 4 CZ + 4 $\sqrt{X}$ layers (432 ns) against their
+450 ns.
+Open questions
+• 
+Gate block, 432 ns against 450 ns.
+ Buffers between pulses, or an extra layer in
+PNNL's native schedule? Revisit when we build our own CZ schedule.
+• 
+Reset error.
+ PNNL lists none; we use the long-readout error ("the same flip after
+reset").
+• 
+Which placement PNNL used.
+ Fig. 1a shows it, but the qubit indices are not listed.
+• 
+Meaning of the reported CZ error.
+ Isolated and full-layer errors differ about
+twofold; we will run both.
+• 
+Decoder gap.
+ PNNL's headline numbers use maximum-likelihood decoding; MWPM
+In [9]:
+track_b_progress_presentation about:srcdoc
+11 of 12
+03/12/2026, 22:56
+=== Track B Page 12 ===
+will read somewhat higher.
+Next steps
+1. 
+Write our own d = 3 circuit in Stim using the chip's native gates (with track A).
+2. 
+Add noise to it from the model's error rates and durations.
+3. 
+Reproduce PNNL's d = 3 error per round (about 0.52%).
+4. 
+Give each qubit its own values, to model a realistic, uneven chip.
+5. 
+Sweeps: other codes (XZZX), weak qubits and larger distances.
+ 
+In [ ]:
+track_b_progress_presentation about:srcdoc
+12 of 12
+03/12/2026, 22:56
+=========================================
+CSV: ibm_phoenix_calibrations_2026-12-08T16_18_42Z.csv (120, 21)
+  Qubit: n=120/120, mean=59.5, median=59.5, std=34.7851, min=0, max=119
+  T1 (us): n=119/120, mean=171.15, median=179.394, std=55.5695, min=16.8822, max=291.143
+  T2 (us): n=119/120, mean=147.339, median=146.265, std=50.1558, min=10.1379, max=287.85
+  Readout assignment error: n=120/120, mean=0.0134755, median=0.00463867, std=0.0480939, min=0.00146484, max=0.499756
+  Init error: n=118/120, mean=0.000140381, median=3.25328e-05, std=0.000326453, min=1e-05, max=0.00239441
+  Prob meas0 prep1: n=120/120, mean=0.0174459, median=0.00708008, std=0.0502915, min=0.00170898, max=0.498291
+  Prob meas1 prep0: n=120/120, mean=0.00950521, median=0.00195312, std=0.0471105, min=0, max=0.501221
+  Readout length (ns): n=120/120, mean=1340, median=1340, std=0, min=1340, max=1340
+  ID error: n=118/120, mean=0.000457565, median=0.000236099, std=0.000963414, min=0.000111027, max=0.00936952
+  Single-qubit gate length (ns): n=120/120, mean=40, median=40, std=0, min=40, max=40
+  RX error: n=118/120, mean=0.000457565, median=0.000236099, std=0.000963414, min=0.000111027, max=0.00936952
+  Z-axis rotation (rz) error: n=120/120, mean=0, median=0, std=0, min=0, max=0
+  √x (sx) error: n=118/120, mean=0.000457565, median=0.000236099, std=0.000963414, min=0.000111027, max=0.00936952
+  Pauli-X error: n=118/120, mean=0.000457565, median=0.000236099, std=0.000963414, min=0.000111027, max=0.00936952
+  XSLOW error: n=118/120, mean=0.000457565, median=0.000236099, std=0.000963414, min=0.000111027, max=0.00936952
+  CZ error: n=119/120, unique=119, sample=['1:0.0010647605198760846;10:0.0017196866337689798', '2:0.00120181684128845;11:0.001462279186973059;0:0.0010647605198760846', '1:0.00120181684128845;3:0.0022463674472626427;12:0.0026265036574729117']
+  Gate length (ns): n=120/120, unique=120, sample=['1:68;10:68', '2:68;11:68;0:68', '1:68;3:68;12:68']
+  RZZ error: n=119/120, unique=119, sample=['1:0.0030059927864890534;10:0.0020593693535836677', '2:0.00412856397449482;11:0.004225492362238847;0:0.0030059927864890534', '1:0.00412856397449482;3:0.001576065441454222;12:0.002750170700972221']
+  MEASURE error: n=120/120, mean=0.0134755, median=0.00463867, std=0.0480939, min=0.00146484, max=0.499756
+  MEASURE_2 error: n=120/120, mean=0.0148722, median=0.00476074, std=0.0505346, min=0.00109863, max=0.496948
+  Operational: n=120/120, unique=1, sample=['Yes']
+  Parsed CZ error entries: count=428, mean=0.00634338, median=0.00179552, std=0.0199582, min=0.000745649, max=0.186022
+=========================================
+CSV: ibm_chicago_calibrations_2026-12-08T18_10_42Z.csv (120, 21)
+  Qubit: n=120/120, mean=59.5, median=59.5, std=34.7851, min=0, max=119
+  T1 (us): n=120/120, mean=172.067, median=185.147, std=58.7547, min=7.81159, max=290.736
+  T2 (us): n=120/120, mean=176.037, median=168.425, std=102.775, min=12.097, max=381.118
+  Readout assignment error: n=120/120, mean=0.010199, median=0.00616455, std=0.0111278, min=0.00134277, max=0.0634766
+  Init error: n=111/120, mean=0.000131361, median=3.48563e-05, std=0.000239701, min=1e-05, max=0.00150396
+  Prob meas0 prep1: n=120/120, mean=0.0157593, median=0.00964355, std=0.0184929, min=0.00195312, max=0.125977
+  Prob meas1 prep0: n=120/120, mean=0.00463867, median=0.00231934, std=0.00828115, min=0, max=0.0603027
+  Readout length (ns): n=120/120, mean=1340, median=1340, std=0, min=1340, max=1340
+  ID error: n=120/120, mean=0.000448163, median=0.000195675, std=0.000893275, min=7.20041e-05, max=0.00708915
+  Single-qubit gate length (ns): n=120/120, mean=32.4, median=32, std=2.50847, min=32, max=48
+  RX error: n=120/120, mean=0.000448163, median=0.000195675, std=0.000893275, min=7.20041e-05, max=0.00708915
+  Z-axis rotation (rz) error: n=120/120, mean=0, median=0, std=0, min=0, max=0
+  √x (sx) error: n=120/120, mean=0.000448163, median=0.000195675, std=0.000893275, min=7.20041e-05, max=0.00708915
+  Pauli-X error: n=120/120, mean=0.000448163, median=0.000195675, std=0.000893275, min=7.20041e-05, max=0.00708915
+  XSLOW error: n=120/120, mean=0.000448163, median=0.000195675, std=0.000893275, min=7.20041e-05, max=0.00708915
+  CZ error: n=120/120, unique=120, sample=['1:0.001805828425383793;10:0.0016020108525950927', '2:0.0011199913493776248;11:0.001353304219146645;0:0.001805828425383793', '1:0.0011199913493776248;3:0.021113965484976877']
+  Gate length (ns): n=120/120, unique=120, sample=['1:68;10:108', '2:68;11:68;0:68', '1:68;3:68;12:68']
+  RZZ error: n=120/120, unique=120, sample=['1:0.001498031096315161;10:0.0019256561722295895', '2:0.0040640005484191555;11:0.0016570405354852658;0:0.001498031096315161', '1:0.0040640005484191555;3:0.04088883512364955']
+  MEASURE error: n=120/120, mean=0.010199, median=0.00616455, std=0.0111278, min=0.00134277, max=0.0634766
+  MEASURE_2 error: n=120/120, mean=0.0104736, median=0.00561523, std=0.0153938, min=0.0012207, max=0.140381
+  Operational: n=120/120, unique=1, sample=['Yes']
+  Parsed CZ error entries: count=416, mean=0.00652736, median=0.00181405, std=0.0144629, min=0.00083046, max=0.127517
+
+
+```
+
+Got it—let’s slow down and walk through everything clearly, thoroughly, and from scratch so you have the full picture without feeling rushed or glossed over.
+
+---
+
+### Part 1: What the Whole Project Is About & What We Aim to Do
+
+#### 1. The Big Problem Behind the Project
+
+Quantum computers are getting bigger, but individual physical quantum operations still make mistakes—roughly **1 in 1,000 operations** fails on today’s best physical qubits. If a future fault-tolerant machine (such as IBM’s planned **Starling** vision of around 200 logical qubits running ~100 million operations) needs logical operations to succeed reliably at that scale, physical error rates alone are not enough.
+
+To solve this, **quantum error correction (QEC)** spreads a single *logical* qubit across many *physical* qubits and repeatedly checks for errors without measuring (and collapsing) the stored quantum state itself:
+
+* **Data qubits** hold the shared logical state.
+
+
+* **Measure (syndrome) qubits** entangle with neighboring data qubits to check parities (catching bit flips and phase flips).
+
+
+* A **detection event** happens when a parity check changes from one round to the next, signaling that an error likely occurred nearby.
+
+
+* A **decoder** looks at the pattern of detection events across space and time, guesses what physical errors happened, and tracks/applies the correction so the logical qubit survives.
+
+
+
+#### 2. Why IBM Nighthawk—and Why "Hardware-Aware"?
+
+IBM’s **Nighthawk** architecture uses a **$12 \times 10$ square grid of 120 qubits with 218 tunable couplers**. Unlike IBM’s earlier heavy-hex chips (where each qubit has at most 3 neighbors), a square grid gives up to 4 neighbors per qubit, matching 2D surface-code parity checks naturally and including fast per-qubit dissipative reset ($\approx 400\text{ ns}$).
+
+Recent Nighthawk preprints (from October–November 2026 on `ibm_phoenix`, including Kan et al. *arXiv:2610.23840*, Harper et al. *arXiv:2610.32347*, and Liao et al. *arXiv:2611.22035*) show encouraging progress alongside a clear **gap between simple/ideal simulations and real hardware results**:
+
+* With ideal or simple uniform assumptions, a distance-5 ($d=5$) surface code might look like it achieves $\sim 0.11\%$ error per round ($\Lambda \approx 2.85$), or $\sim 0.28\%$ when adding basic weak qubits/couplers in a simple simulation.
+
+
+* In reported hardware measurements (e.g., Harper et al. at $d=5$), error per round is around $\sim 0.86\%$ and $\Lambda$ sits around $\sim 1.0\text{--}1.85$.
+
+
+
+The gap comes from real-device effects that grow as patches get larger (such as $d=5$, where only 16 placements fit on the grid and cover ~41% of the chip):
+
+* **Weak qubits and couplers** that cannot always be dodged on larger patches
+
+
+* **Leakage** out of the computational subspace that lingers and corrupts neighbors over rounds
+
+
+* **Dephasing during relatively slow readout** (~1.1–1.94 $\mu\text{s}$), which accounts for a large share of the modeled error budget
+
+
+* **Crosstalk and time drift** across gates and hours
+
+
+* **Decoder noise mismatch**, where the decoder uses inaccurate or overly uniform noise assumptions
+
+
+
+#### 3. Our Project Goals & Four "Hardware-Aware Levers"
+
+Our goal is to build an open-source **hardware-aware QEC toolkit and benchmark**—primarily **in simulation on our own machines** (any IBM hardware run requires explicit mentor approval and an agreed QPU-time budget). We test four hardware-aware levers:
+
+* **Walking circuits + fast reset:** Swapping data and measure roles across rounds so every qubit gets reset periodically via Nighthawk’s ~400 ns dissipative reset instead of letting leaked states linger.
+
+
+* **Defect-aware layouts:** Choosing or shaping patch placements around the worst weak qubits/couplers.
+
+
+* **Noise-tailored XZZX frames:** Rotating single-qubit bases on alternating data qubits to better handle dephasing-dominated noise.
+
+
+* **Learned / data-fitted noise models & stronger decoders:** Feeding realistic per-qubit/device error information into decoding and comparing matching against stronger decoders.
+
+
+
+Key benchmark goals include driving $d=5$ per-round error down toward $\le 0.25\%$ (across both $X$ and $Z$ bases), reaching $\Lambda \ge 2$ from $d=3$ to $d=5$ averaged over placements, keeping error flat over long round counts (150+ up to 500+ rounds), and delivering a clean open-source repository, technical report, and QAMP showcase.
+
+---
+
+### Part 2: Top-to-Bottom Architecture, Dependencies & Your Colleagues' Progress
+
+#### How the Project Flows From Top to Bottom
+
+Every QEC simulation run follows a clear chain from **hardware model $\rightarrow$ circuit construction $\rightarrow$ noisy syndrome sampling $\rightarrow$ decoding & error-suppression metrics**:
+
+1. **Track B — Noise Model & Device Calibration (`NighthawkR2` + Stim Noise)**
+
+
+* Models the Nighthawk $12 \times 10$ topology, native gates (`cz`, `sx`, `x`, `rz`, `id`, `delay`, `reset`, `measure`, `measure_2`), gate/readout durations, and error rates ($T_1$, $T_2$, 1Q/CZ/readout/reset errors).
+
+
+* Converts calibrated device errors into **Stim** noise probabilities (for example, $p_{\mathrm{1Q}} = 2\,r_{\mathrm{1Q}}$ and $p_{\mathrm{CZ}} = \frac{4}{3}\,r_{\mathrm{CZ}}$) and models idles/readouts.
+
+
+
+
+2. **Track A — Circuits & Layouts (Qiskit + Stim)**
+
+
+* Builds surface-code memory circuits on the $12 \times 10$ grid: static circuits ($d=3$, $d=5$), **walking circuits**, **defect-aware layouts**, and **XZZX circuits**, handling layout mapping and routing cleanly.
+
+
+
+
+3. **Track C — Decoders & Error-Suppression Evaluation (Your Track: PyMatching, DEMs, BP / Neural)**
+
+
+* Takes the noisy circuits / **Detector Error Models (DEMs)** from combining Track A and Track B, decodes detection events, computes **Logical Error Probability ($\mathrm{LEP}(r)$)**, fits **error per round ($\varepsilon$)** and **suppression factor ($\Lambda$)**, tests decoder noise mismatch, and compares baseline matching against data-fitted priors and advanced decoders.
+
+
+
+
+
+#### Exact Dependencies Between Your Work (Track C) and Tracks A & B
+
+* **What Track C needs from Track A:** Valid, working surface-code circuits (starting at $d=3$, then $d=5$, across round counts $r$, placements, and circuit families like static, walking, defect-aware, and XZZX) with accurate **detector** and **logical observable** annotations so decoding actually measures logical flips properly.
+
+
+* **What Track C needs from Track B:** Noisy circuits or noise-model parameters (uniform medians first, then heterogeneous per-qubit/coupler values, weak qubits, and dephasing/biased regimes) so you can generate realistic DEMs and sample noisy syndromes.
+
+
+* **What Tracks A & B need back from Track C:** Quantitative proof of whether a circuit modification or noise model helps or hurts once decoded—plus visibility into how much **decoder mismatch** inflates logical errors when a decoder uses the wrong noise assumptions.
+
+
+
+#### Progress Made by Your Colleagues
+
+**1. Track B Progress (`track_b_progress_presentation (1).pdf`)**
+
+* Checked IBM account access and confirmed `ibm_phoenix` is not visible on the account (only `ibm_fez`, `ibm_kingston`, and `ibm_marrakesh` Heron 156-qubit backends appear), establishing a fallback combining Kan et al. Table I medians/ranges and durations with `FakeMiami` and `FakeBerlin` ($12 \times 10$) grid snapshots.
+
+
+* Verified the local simulation stack (`Python 3.12.0`, `Qiskit 2.6.3`, `qiskit-ibm-runtime 0.52.1`, `qiskit-aer 0.18.4`, `Stim 1.16.0`, `PyMatching 2.4.0`, `sinter 1.16.0`, `numpy 2.5.5`, `scipy 1.18.1`, `pandas 3.1.2`, `matplotlib 3.11.2`), passing a noiseless $d=3$ check (0 detection events and 0 logical flips in 1,000 shots), getting 77 logical errors in 100,000 shots (0.077%) at $p = 10^{-3}$ ($d=3$, 3 rounds), and observing a threshold crossing near $p \approx 0.6\%$ in a simple $d=3$ vs. $d=5$ sweep.
+
+
+* Built `NighthawkR2` (120 qubits, 218 couplers, PNNL day-1 medians, native gates including both `measure` and `measure_2`) and verified **zero SWAPs across all 96 possible $d=3$ placements** ($8 \times 6 \times 2$), with scheduled round lengths of **2372 ns** (long readout + fused reset vs. PNNL’s 2390 ns) and **1572 ns** (short readout + fused reset vs. PNNL’s 1590 ns)—within 18 ns of PNNL.
+
+
+* Outlined open questions and next steps: the 18 ns gate-block difference (432 ns vs. 450 ns), reset error modeling, unknown exact PNNL placement indices, isolated vs. full-layer CZ error definitions, and the decoder gap (MLE vs. MWPM), followed by building the native $d=3$ Stim circuit with Track A, adding noise, reproducing PNNL’s $\sim 0.52\%$ error per round, adding per-qubit variation, and running sweeps.
+
+
+
+**2. Calibration CSV Progress (`ibm_phoenix_calibrations_2026-12-08T16_18_42Z.csv` and `ibm_chicago_calibrations_2026-12-08T18_10_42Z.csv`)**
+Both files are 120-row by 21-column calibration tables captured on **December 8, 2026**, with all 120 qubits marked `Operational = Yes`. Here is what the numbers show across both snapshots:
+
+| Metric | `ibm_phoenix` CSV (n=120 rows) | `ibm_chicago` CSV (n=120 rows) |
+| --- | --- | --- |
+| **`T1 (us)`** | median `179.39`, mean `171.15`, min `16.88`, max `291.14` (119 non-null) | median `185.15`, mean `172.07`, min `7.81`, max `290.74` (120 non-null) |
+| **`T2 (us)`** | median `146.27`, mean `147.34`, min `10.14`, max `287.85` (119 non-null) | median `168.43`, mean `176.04`, min `12.10`, max `381.12` (120 non-null) |
+| **Readout / `MEASURE` error** | median `0.004639`, mean `0.013476`, min `0.001465`, max `0.499756` | median `0.006165`, mean `0.010199`, min `0.001343`, max `0.063477` |
+| **`MEASURE_2` error** | median `0.004761`, mean `0.014872`, min `0.001099`, max `0.496948` | median `0.005615`, mean `0.010474`, min `0.001221`, max `0.140381` |
+| **`√x (sx)` error** | median `0.000236`, mean `0.000458`, min `0.000111`, max `0.009370` (118 non-null) | median `0.000196`, mean `0.000448`, min `7.20e-05`, max `0.007089` (120 non-null) |
+| **Parsed `CZ error` pairs** | 428 entries: median `0.001796`, mean `0.006343`, min `0.000746`, max `0.186022` | 416 entries: median `0.001814`, mean `0.006527`, min `0.000830`, max `0.127517` |
+
+Both CSVs also record `Init error`, directional readout probabilities (`Prob meas0 prep1`, `Prob meas1 prep0`), `Readout length (ns)` (1340 ns across all rows), `ID error`, `Single-qubit gate length (ns)` (40 ns in Phoenix; 32–48 ns in Chicago), `RX error`, `Z-axis rotation (rz) error` (0), `Pauli-X error`, `XSLOW error`, per-neighbor `Gate length (ns)` strings, and `RZZ error` strings. Crucially, the wide spread between medians and extreme max/min values confirms that **real chips have strong qubit-to-qubit and coupler-to-coupler non-uniformity**—which directly feeds into testing defect-aware layouts and data-fitted decoders.
+
+---
+
+### Part 3: Your Part (Track C: Decoders) — Detailed Walkthrough From Scratch to Finish
+
+In **Track C**, you are the **decoder and error-suppression analyst**. While Track B builds the noise model and Track A builds the circuits, **your job is to determine how accurately errors can be inferred from syndromes, how much logical error actually occurs, and whether error suppression ($\Lambda$) improves across codes, layouts, noise regimes, and decoders**.
+
+#### Phase 1: Master the Decoding Math & Evaluation Pipeline
+
+Before running large sweeps, make sure your calculation pipeline is rock-solid on every metric:
+
+1. **Detection events & observables:** In a Stim circuit, detectors compare parity measurements between rounds so a clean circuit produces zero detection events, while physical errors flip specific detectors and possibly the logical observable.
+
+
+2. **Logical Error Probability ($\mathrm{LEP}(r)$):** For a circuit run for $r$ rounds over $N_{\text{shots}}$ trials, decode each shot’s detector record to predict whether the logical observable flipped, compare against the true logical observable, and compute:
+
+$$\mathrm{LEP}(r) = \frac{\text{number of logical errors}}{\text{total shots}}$$
+
+
+
+(along with standard binomial uncertainty $\sigma = \sqrt{\mathrm{LEP}(1-\mathrm{LEP})/N_{\text{shots}}}$).
+
+
+3. **Error per round ($\varepsilon$):** Following Kan et al. as laid out in Track B, fit across round counts (such as $r \in \{3, 5, 9, 13\}$):
+
+$$1 - 2\,\mathrm{LEP}(r) = A\,(1 - 2\varepsilon)^r$$
+
+
+
+where $A$ captures state-preparation and final readout boundary effects, and $\varepsilon$ is the per-round logical error rate.
+
+
+4. **Suppression factor ($\Lambda$):** Compare error rates across code distances (such as $d=3$ to $d=5$):
+
+$$\Lambda = e^{-2\beta} \approx \frac{\varepsilon(d)}{\varepsilon(d+2)} \quad \text{from} \quad \ln \varepsilon(d) = \alpha + \beta d$$
+
+
+
+Values of $\Lambda > 1$ mean increasing distance suppresses logical errors.
+
+
+
+#### Phase 2: Build the PyMatching Baseline on $d=3$ (First Milestone)
+
+1. Take Track A’s $d=3$ surface-code circuit and Track B’s initial noise model (starting with uniform/median parameters).
+
+
+2. Extract the **Detector Error Model (DEM)** from the noisy Stim circuit (`dem = circuit.detector_error_model(decompose_errors=True)`).
+3. Initialize `pymatching.Matching.from_detector_error_model(dem)` and sample shots (using `stim.Circuit.compile_detector_sampler()` or `sinter` when scaling to large shot counts).
+
+
+4. Compute $\mathrm{LEP}(r)$ across rounds and fit $\varepsilon$. Check how your MWPM result compares against the PNNL $d=3$ reference ($\sim 0.52\%$ per round) and document any **decoder gap** (since MWPM is fast and graph-based, whereas maximum-likelihood decoding can achieve lower error).
+
+
+
+#### Phase 3: Scale to $d=5$ and Measure $\Lambda$ Across Placements & Bases
+
+1. Once $d=3$ works cleanly, expand to $d=5$ circuits (remembering that $d=5$ has only 16 possible placements on the $12 \times 10$ grid and covers ~41% of the chip, making it far more sensitive to weak qubits/couplers than $d=3$'s 96 placements).
+
+
+2. Evaluate **both $X$ and $Z$ memory bases** across multiple placements rather than cherry-picking a single "best" spot.
+
+
+3. Compute $\varepsilon(d=3)$, $\varepsilon(d=5)$, and $\Lambda$ across placements—observing both the average $\Lambda$ and how much $\Lambda$ spreads when weak qubits or couplers sit inside the patch.
+
+
+
+#### Phase 4: Investigate Decoder Noise Mismatch & Data-Fitted Noise Priors
+
+1. A major reason decoders underperform on hardware is **decoder mismatch**: the decoder assumes uniform or outdated error rates that do not match the actual noise distribution of the circuit/device.
+
+
+2. Build an experiment where:
+* **True data** comes from a heterogeneous/realistic noise model (for example, per-qubit/coupler variations derived from the calibration CSVs or `FakeMiami`/`FakeBerlin` patterns, weak qubits, or extra readout dephasing).
+
+
+* **Baseline decoder** decodes using a uniform or mismatched DEM.
+* **Data-fitted decoder** builds its DEM/weights from the true/calibrated per-element error model (or learned/estimated noise statistics).
+
+
+
+
+3. Measure the exact multiplicative reduction in logical error rate (and gain in $\Lambda$) from fixing decoder mismatch.
+
+
+
+#### Phase 5: Stretch Goal — Relay-BP or Neural Decoder (PyTorch)
+
+1. After establishing your PyMatching + data-fitted baseline, test a stronger decoder—either **Relay-BP** (belief propagation with relay/disambiguation for tricky/loopy or non-matching structures) or a **neural decoder in PyTorch** trained on sampled detector syndromes and logical observable targets (using a GPU if available).
+
+
+2. Run apples-to-apples comparisons against PyMatching on the same circuits and noise models (especially when noise is biased/dephasing-heavy, as in XZZX, or when non-uniform/correlated errors appear).
+
+
+3. Track both **accuracy ($\mathrm{LEP}$, $\varepsilon$, $\Lambda$)** and **computational cost / runtime** so you can give honest trade-offs rather than hype.
+
+
+
+#### Phase 6: Cross-Lever Evaluation, Ablations & Final Deliverables
+
+1. Bring all four hardware-aware levers together in structured ablations (walking circuits + fast reset, defect-aware layouts, XZZX frames, and learned/data-fitted noise & decoders) across round counts (including long-round behavior up to 150+ / 500+ rounds).
+
+
+2. Produce clean plots (error per round vs. distance/placement, $\Lambda$ distributions, round-scaling curves, and decoder comparison charts), reproducible code/notebooks in the shared repository, and your sections of the technical report and QAMP presentation.
+
+
+
+---
+
+Whenever you're ready, we can take this one small piece at a time—for instance, writing a clean starter script for **Phase 2** (DEM $\rightarrow$ PyMatching $\rightarrow$ $\mathrm{LEP}(r)$ $\rightarrow$ $\varepsilon$ fit) or exploring weak qubits in the two CSVs. What feels easiest to tackle next?```python
+import pypdf
+import pandas as pd
+
+for pdf_name in ["track_b_progress_presentation (1).pdf", "QAMP2026_QEC_IBM_Quantum_Hardware.pptx"]:
+    print("=========================================")
+    print("FILE:", pdf_name)
+    reader = pypdf.PdfReader(pdf_name)
+    print("Num pages:", len(reader.pages))
+    for i, page in enumerate(reader.pages):
+        print(f"--- Page {i+1} ---")
+        print(page.extract_text())
+
+for csv_name in ["ibm_phoenix_calibrations_2026-12-08T16_18_42Z.csv", "ibm_chicago_calibrations_2026-12-08T18_10_42Z.csv"]:
+    df = pd.read_csv(csv_name)
+    print("=========================================")
+    print("CSV:", csv_name, df.shape)
+    for col in df.columns:
+        s = df[col]
+        if pd.api.types.is_numeric_dtype(s):
+            print(f"  {col}: non-null={s.notna().sum()}/{len(s)}, mean={s.mean():.6g}, median={s.median():.6g}, std={s.std():.6g}, min={s.min():.6g}, max={s.max():.6g}")
+        else:
+            print(f"  {col}: non-null={s.notna().sum()}/{len(s)}, unique={s.nunique()}, sample={list(s.dropna().unique()[:4])}")
+
+
+```
+
+```text
+=========================================
+FILE: track_b_progress_presentation (1).pdf
+Num pages: 12
+--- Page 1 ---
+Track B: a minimal model of IBM Nighthawk
+for surface-code memory
+QAMP 2026, "Scaling the surface code on IBM Nighthawk"
+Track B builds a calibration-driven model of Nighthawk r2 (ibm_phoenix) and uses it to
+reproduce the distance-3 surface-code memory of Kan et al. (PNNL, arXiv:2610.23840).
+Later it runs sweeps over codes, placements and weak qubits.
+What this notebook shows
+1. 
+Goal, notation and target numbers
+2. 
+Data: what we can and cannot access
+3. 
+Checking the simulation toolchain
+4. 
+Building a Nighthawk model in Qiskit
+5. 
+Open questions and next steps
+Everything here runs on a laptop, with no IBM account and no QPU.
+What we have done so far
+1. 
+Plan.
+ Wrote the track B plan: Qiskit for the device, targets from PNNL.
+2. 
+Access check.
+ Confirmed that our IBM account cannot see ibm_phoenix, and
+chose a synthetic-calibration fallback.
+3. 
+Data.
+ Collected PNNL Table I and durations, and per-qubit snapshots of FakeMiami
+and FakeBerlin.
+4. 
+Toolchain check.
+ textbook d = 3 memory decodes correctly; passed on our
+machine.
+5. 
+Nighthawk model.
+NighthawkR2
+ backend with r2 durations and PNNL medians;
+d = 3 round placed with zero SWAPs on all 96 placements; passed on our machine.
+AI disclaimer.
+ The plan, code and this notebook were prepared with help
+from Claude, an AI assistant. Numbers quoted from Kan et al.
+(arXiv:2610.23840) were human checked against the paper.
+import
+numpy
+as
+np
+import
+pandas
+as
+pd
+import
+matplotlib.pyplot
+as
+plt
+from
+matplotlib.patches
+import
+Rectangle
+import
+m0_check_environment
+as
+toolchain
+from
+nighthawk_r2
+import
+NighthawkR2
+,
+NUM_ROWS
+,
+NUM_COLS
+,
+DURATIONS
+,
+ROUND_N
+In [1]:
+track_b_progress_presentation about:srcdoc
+1 of 12
+03/12/2026, 22:56
+--- Page 2 ---
+from
+surface_code_d3
+import
+Placement
+,
+all_placements
+,
+physical_layout
+,
+roun
+import
+m1_check_backend
+as
+model_check
+plt
+.
+rcParams
+.
+update
+({
+"figure.dpi"
+:
+110
+,
+"font.size"
+:
+10
+})
+Notation
+A rotated surface code of distance $d$ stores one logical qubit in $d^2$ data qubits
+checked by $d^2 - 1$ measure qubits; d = 3 uses 17 qubits and corrects any single
+error. One 
+round
+ entangles each measure qubit with its neighbours through four CZ
+layers and reads it out. A check whose outcome changes between rounds is a 
+detection
+event
+; the decoder (PyMatching, minimum-weight perfect matching) pairs them to infer
+the errors.
+After $r$ rounds the 
+logical error probability
+ $\mathrm{LEP}(r)$ is the fraction of shots
+whose decoded result is wrong. Following PNNL, the error per round $\varepsilon$ and
+the suppression factor $\Lambda$ come from
+$$1 - 2\,\mathrm{LEP}(r) = A\,(1 - 2\varepsilon)^{r}, \qquad r \in \{3, 5, 9, 13\},$$
+$$\ln \varepsilon(d) = \alpha + \beta d, \qquad \Lambda = e^{-2\beta} \approx
+\frac{\varepsilon(d)}{\varepsilon(d+2)}.$$
+$A$ absorbs preparation and final readout errors. $\Lambda > 1$ means a larger code
+helps. A 
+placement
+ is the choice of which 17 physical qubits host the d = 3 patch.
+Target numbers (Kan et al., arXiv:2610.23840)
+Quantity
+Z memory
+X memory
+$\varepsilon$ at d = 3, optimized recipe
+0.526%
+0.523%
+$\varepsilon$ at d = 6 (other distance 3)
+0.244%
+0.220%
+$\Lambda$ over d = 3 to 6
+1.68
+1.85
+d = 3, long readout, fused reset, no echo
+0.82%
+1.67%
+d = 3, short readout, fused reset, no echo
+0.63%
+0.98%
+5-round LEP across 88 d = 3 placements
+3.4% to 17.2%
+6.0% to 39.8%
+First goal: the d = 3 rows. Stretch goal: $\Lambda$ and the spread over placements.
+Model architecture
+Layer
+Tool
+Holds
+1. Calibration
+CSV / pandas
+$T_1$, $T_2$, gate and readout
+track_b_progress_presentation about:srcdoc
+2 of 12
+03/12/2026, 22:56
+--- Page 3 ---
+Layer
+Tool
+Holds
+errors, durations
+2. Device
+Qiskit 
+Target
+ in
+NighthawkR2(BackendV2)
+coupling map, basis, error and
+duration per qubit and coupler
+3. Code
+circuits
+Stim
+surface and XZZX memories on any
+placement
+4. Noise
+pass over the Stim circuit
+depolarizing, readout flips, $T_1$/
+$T_2$ idles
+5. Decode
+and fit
+PyMatching, sinter
+$\mathrm{LEP}(r)$, $\varepsilon$,
+$\Lambda$
+Calibrated errors $r$ become Stim probabilities $p$ through $p_{\mathrm{1Q}} =
+2\,r_{\mathrm{1Q}}$ and $p_{\mathrm{CZ}} = \tfrac{4}{3}\,r_{\mathrm{CZ}}$. Qiskit Aer
+is only a cross-check.
+Data access: ibm_phoenix is not visible
+check_ibm_phoenix_access.ipynb
+ showed that our IBM account sees only
+ibm_fez, ibm_kingston and ibm_marrakesh (Heron, 156 qubits), not ibm_phoenix.
+Fallback.
+ We combine two public sources:
+• 
+How good the chip is:
+ PNNL Table I medians and ranges for ibm_phoenix (three
+run days), and PNNL's gate and readout durations.
+• 
+How quality varies across the grid:
+FakeMiami
+ and 
+FakeBerlin
+ in qiskit-ibm-
+runtime, snapshots of older Nighthawk chips with the same 12 × 10 grid.
+For now, every qubit and coupler gets the PNNL median; realistic qubit-to-qubit variation
+comes later. If a phoenix snapshot becomes available, it drops in through the same
+calibration file.
+track_b_progress_presentation about:srcdoc
+3 of 12
+03/12/2026, 22:56
+--- Page 4 ---
+table1
+=
+pd
+.
+read_csv
+(
+"data/pnnl_table1_ibm_phoenix.csv"
+)
+.
+set_index
+(
+"quantity
+table1
+[[
+"unit"
+,
+"day1_median"
+,
+"day1_min"
+,
+"day1_max"
+,
+"day3_median"
+]]
+unit
+day1_median
+day1_min
+day1_max
+day3_median
+quantity
+T1
+us
+190.00000
+66.00000
+310.0000
+181.00000
+T2
+us
+160.00000
+12.00000
+274.0000
+154.00000
+X_error
+1
+0.00019
+0.00012
+0.0025
+0.00021
+CZ_error
+1
+0.00140
+0.00087
+0.0160
+0.00160
+measure_error
+1
+0.00510
+0.00230
+0.0260
+0.00510
+measure_2_error
+1
+0.00440
+0.00070
+0.0870
+0.00420
+pd
+.
+read_csv
+(
+"data/pnnl_durations_ibm_phoenix.csv"
+)
+In [2]:
+Out[2]:
+In [3]:
+track_b_progress_presentation about:srcdoc
+4 of 12
+03/12/2026, 22:56
+--- Page 5 ---
+key
+item
+duration
+unit
+approximate
+source
+quote
+0
+cz
+CZ
+68
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+Native CZ
+gates
+lasted 68
+ns
+1
+1q
+1Q (X, sqrt
+X)
+40
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+sqrt X and
+X gates
+lasted 40
+ns. Rz
+rotations ...
+2
+measure
+measure
+1940
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+compared
+with 1.94
+us for the
+standard
+measure...
+3
+measure_2
+measure_2
+1140
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+measure_2
+... reads a
+qubit in
+1.14 us on
+this...
+4
+reset
+separate
+reset
+400
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+A separate
+reset
+added
+0.40 us
+5
+gate_block
+4 CZ
+layers + 1Q
+gates
+450
+ns
+yes
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+the four
+entangling
+layers and
+their
+associate...
+6
+round_long
+round,
+long
+readout
+2390
+ns
+yes
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+Rounds
+without
+reset or
+with fused
+reset
+laste...
+7
+round_short
+round,
+short
+readout
+1590
+ns
+yes
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+and 1.59
+us with the
+short
+readout
+The Nighthawk grid (FakeMiami snapshot)
+120 qubits on a 12 × 10 square grid, index $= 10 \times \mathrm{row} +
+\mathrm{column}$, 218 CZ couplers. Colour shows the snapshot's readout error per
+qubit; white lines are couplers, red ones are dead. These are older-chip numbers
+(readout about 1.8% against 0.51% on r2), so only the pattern is reused.
+from
+qiskit_ibm_runtime.fake_provider
+import
+FakeMiami
+Out[3]:
+In [4]:
+track_b_progress_presentation about:srcdoc
+5 of 12
+03/12/2026, 22:56
+--- Page 6 ---
+fake
+=
+FakeMiami
+()
+ft
+=
+fake
+.
+target
+readout
+=
+np
+.
+array
+([
+ft
+[
+"measure"
+][(
+q
+,)]
+.
+error
+for
+q
+in
+range
+(
+fake
+.
+num_qubits
+cz
+=
+{
+tuple
+(
+sorted
+(
+e
+)):
+p
+.
+error
+for
+e
+,
+p
+in
+ft
+[
+"cz"
+]
+.
+items
+()}
+fig
+,
+ax
+=
+plt
+.
+subplots
+(
+figsize
+=
+(
+5.2
+,
+6
+))
+im
+=
+ax
+.
+imshow
+(
+readout
+*
+100
+,
+cmap
+=
+"viridis"
+,
+origin
+=
+"upper"
+)
+for
+(
+a
+,
+b
+),
+err
+in
+cz
+.
+items
+():
+(
+r0
+,
+c0
+),
+(
+r1
+,
+c1
+)
+=
+grid_position
+(
+a
+),
+grid_position
+(
+b
+)
+dead
+=
+err
+is
+None
+or
+err
+>=
+0.5
+ax
+.
+plot
+([
+c0
+,
+c1
+],
+[
+r0
+,
+r1
+],
+color
+=
+"red"
+if
+dead
+else
+"white"
+,
+lw
+=
+3
+if
+dead
+else
+0.8
+,
+alpha
+=
+1
+if
+dead
+else
+0.5
+,
+zorder
+=
+2
+if
+dea
+ax
+.
+set_xticks
+(
+range
+(
+NUM_COLS
+));
+ax
+.
+set_yticks
+(
+range
+(
+NUM_ROWS
+))
+ax
+.
+set_xlabel
+(
+"Column"
+);
+ax
+.
+set_ylabel
+(
+"Row"
+)
+ax
+.
+set_title
+(
+"FakeMiami: readout error (colour), dead couplers (red)"
+)
+fig
+.
+colorbar
+(
+im
+,
+ax
+=
+ax
+,
+label
+=
+"Readout error (%)"
+,
+shrink
+=
+0.7
+)
+fig
+.
+tight_layout
+();
+plt
+.
+show
+()
+n_dead
+=
+sum
+(
+1
+for
+e
+in
+cz
+.
+values
+()
+if
+e
+is
+None
+or
+e
+>=
+0.5
+)
+print
+(
+f
+"
+{
+fake
+.
+num_qubits
+}
+ qubits, 
+{
+len
+(
+cz
+)
+}
+ couplers, 
+{
+n_dead
+}
+ dead; median 
+120 qubits, 218 couplers, 7 dead; median readout error 1.79%
+Checking the simulation toolchain
+track_b_progress_presentation about:srcdoc
+6 of 12
+03/12/2026, 22:56
+--- Page 7 ---
+Before modelling the chip, we check that the software works on a case where we already
+know the answer.
+1. 
+Same software for everyone.
+requirements.txt
+ pins every package version,
+so all of us get the same results.
+2. 
+A textbook code.
+ Stim generates a standard distance-3 surface-code memory:
+prepare the logical qubit in $|0\rangle$, measure the checks for 3 rounds, then read
+out. Stim can run (sample) this circuit many times; each run is a 
+shot
+.
+3. 
+Without noise.
+ No check should ever fire and the logical qubit should never flip. If
+one did, the circuit or the decoder would be wrong.
+4. 
+With a little noise.
+ We add a small error probability $p = 10^{-3}$ to every gate,
+reset and measurement. The decoder (PyMatching) looks at which checks fired and
+guesses which errors happened; we count the shots where its guess leaves the
+logical qubit flipped. The test passes if this happens in less than 1% of shots, which
+means error correction is doing its job.
+5. 
+The chip layout.
+ We load Qiskit's fake Nighthawk backend and confirm it has 120
+qubits and 218 couplers.
+toolchain
+.
+print_versions
+()
+noiseless_ok
+=
+toolchain
+.
+check_noiseless
+()
+errors
+,
+rate
+=
+toolchain
+.
+logical_error_rate
+(
+toolchain
+.
+surface_code_circuit
+(
+3
+print
+(
+f
+"p = 1e-3, d = 3, 3 rounds: 
+{
+errors
+}
+ logical errors in 100,000 shots 
+Python 3.12.0 on macOS-26.3.1-arm64-arm-64bit
+  qiskit               2.6.3
+  qiskit-ibm-runtime   0.52.1
+  qiskit-aer           0.18.4
+  stim                 1.16.0
+  pymatching           2.4.0
+  sinter               1.16.0
+  numpy                2.5.5
+  scipy                1.18.1
+  pandas               3.1.2
+  matplotlib           3.11.2
+Noiseless d = 3, 3 rounds: 0 shots with detection events, 0 logical flips in 
+1,000 shots -> PASS
+p = 1e-3, d = 3, 3 rounds: 77 logical errors in 100,000 shots (0.077%)
+Below threshold, a larger code helps
+Logical error per shot ($d$ rounds) against the physical error rate. The $d = 5$ curve
+falls below $d = 3$ for small $p$ and the curves cross near $p \approx 0.6\%$, the
+threshold of this simple noise model.
+p_values
+=
+np
+.
+geomspace
+(
+1e-3
+,
+1e-2
+,
+6
+)
+shots
+=
+50_000
+fig
+,
+ax
+=
+plt
+.
+subplots
+(
+figsize
+=
+(
+5.2
+,
+3.8
+))
+for
+d
+in
+(
+3
+,
+5
+):
+r
+=
+np
+.
+array
+([
+toolchain
+.
+logical_error_rate
+(
+toolchain
+.
+surface_code_circui
+In [5]:
+In [6]:
+track_b_progress_presentation about:srcdoc
+7 of 12
+03/12/2026, 22:56
+--- Page 8 ---
+ax
+.
+errorbar
+(
+p_values
+,
+np
+.
+where
+(
+r
+>
+0
+,
+r
+,
+np
+.
+nan
+),
+yerr
+=
+np
+.
+sqrt
+(
+r
+*
+(
+1
+-
+marker
+=
+"o"
+,
+capsize
+=
+3
+,
+label
+=
+f
+"d = 
+{
+d
+}
+"
+)
+ax
+.
+plot
+(
+p_values
+,
+p_values
+,
+"k--"
+,
+lw
+=
+0.8
+,
+label
+=
+"$p_L = p$"
+)
+ax
+.
+set
+(
+xscale
+=
+"log"
+,
+yscale
+=
+"log"
+,
+xlabel
+=
+"Physical error rate $p$"
+,
+ylabel
+=
+"Logical error rate per shot"
+,
+title
+=
+"Rotated surface-code mem
+ax
+.
+grid
+(
+True
+,
+which
+=
+"both"
+,
+alpha
+=
+0.3
+);
+ax
+.
+legend
+()
+fig
+.
+tight_layout
+();
+plt
+.
+show
+()
+track_b_progress_presentation about:srcdoc
+8 of 12
+03/12/2026, 22:56
+--- Page 9 ---
+Building a Nighthawk model in Qiskit
+Qiskit describes a chip with a 
+Target
+: the list of qubits, which pairs of qubits can do a
+two-qubit gate, the native gates, and the duration and error rate of each gate on each
+qubit or pair. We built our own target, wrapped in a backend called 
+NighthawkR2
+, in
+three steps.
+1. 
+Connectivity.
+ We copy the coupling map (which qubits are connected) from
+Qiskit's 
+FakeMiami
+, which has the same 12 × 10 grid. Its calibration numbers
+come from an older chip, so we throw them away.
+2. 
+Native gates.
+ CZ between neighbours; single-qubit gates $\sqrt{X}$, $X$ and
+$R_z$; two readouts, the standard 
+measure
+ and the faster 
+measure_2
+; and
+reset.
+3. 
+Numbers from the paper.
+ Durations from Methods A, and error rates, $T_1$ and
+$T_2$ from Table I. For now every qubit and coupler gets the same value, the
+median (day 1 by default).
+The cell below checks that every qubit and coupler carries exactly those values.
+backend
+=
+NighthawkR2
+(
+day
+=
+1
+)
+backend_ok
+=
+model_check
+.
+check_backend
+(
+backend
+)
+Backend nighthawk_r2_uniform: 120 qubits, 218 couplers, basis ['cz', 'delay'
+, 'id', 'measure', 'measure_2', 'reset', 'rz', 'sx', 'x']
+  PNNL day 1 medians: T1 190 us, T2 160 us, X 1.90e-04, CZ 1.40e-03, measure 
+5.10e-03, measure_2 4.40e-03
+  durations (ns): cz 68, sx 40, x 40, id 40, rz 0, measure 1940, measure_2 1
+140, reset 400
+  uniform on every qubit and coupler: True -> PASS
+A d = 3 patch on the grid
+To run a distance-3 code we need 17 qubits arranged so that each measure qubit is
+directly connected to the data qubits it checks.
+Stim's rotated code lives on a diagonal lattice. Rotating by 45 degrees,
+$$u = \tfrac{1}{2}(x + y), \qquad v = \tfrac{1}{2}(y - x),$$
+turns diagonal neighbours into grid neighbours, so the 17 qubits fill a 5 × 5 block. A
+corner and an orientation give $8 \times 6 \times 2 = 96$ placements.
+placement
+=
+Placement
+(
+row
+=
+4
+,
+col
+=
+3
+,
+orientation
+=
+0
+)
+layout
+=
+physical_layout
+(
+placement
+)
+qc
+,
+order
+=
+round_circuit
+(
+"long"
+,
+"fused"
+)
+measured
+=
+{
+order
+[
+i
+]
+for
+i
+in
+range
+(
+qc
+.
+num_qubits
+)
+if
+any
+(
+inst
+.
+operation
+.
+name
+in
+(
+"measure"
+,
+"measure_2"
+)
+and
+qc
+.
+fi
+for
+inst
+in
+qc
+.
+data
+)}
+In [7]:
+In [8]:
+track_b_progress_presentation about:srcdoc
+9 of 12
+03/12/2026, 22:56
+--- Page 10 ---
+fig
+,
+ax
+=
+plt
+.
+subplots
+(
+figsize
+=
+(
+4.6
+,
+5.4
+))
+for
+a
+,
+b
+in
+{
+tuple
+(
+sorted
+(
+e
+))
+for
+e
+in
+backend
+.
+coupling_map
+.
+get_edges
+()}:
+(
+r0
+,
+c0
+),
+(
+r1
+,
+c1
+)
+=
+grid_position
+(
+a
+),
+grid_position
+(
+b
+)
+ax
+.
+plot
+([
+c0
+,
+c1
+],
+[
+r0
+,
+r1
+],
+color
+=
+"0.85"
+,
+lw
+=
+1
+,
+zorder
+=
+0
+)
+rows
+,
+cols
+=
+zip
+(
+*
+[
+grid_position
+(
+q
+)
+for
+q
+in
+range
+(
+NUM_ROWS
+*
+NUM_COLS
+)])
+ax
+.
+scatter
+(
+cols
+,
+rows
+,
+s
+=
+25
+,
+color
+=
+"0.75"
+,
+zorder
+=
+1
+)
+for
+stim_q
+,
+phys
+in
+layout
+.
+items
+():
+r
+,
+c
+=
+grid_position
+(
+phys
+)
+is_measure
+=
+stim_q
+in
+measured
+ax
+.
+scatter
+(
+c
+,
+r
+,
+s
+=
+140
+,
+zorder
+=
+2
+,
+color
+=
+"tab:orange"
+if
+is_measure
+else
+label
+=
+"measure qubit"
+if
+is_measure
+else
+"data qubit"
+)
+ax
+.
+text
+(
+c
+,
+r
+,
+str
+(
+phys
+),
+ha
+=
+"center"
+,
+va
+=
+"center"
+,
+fontsize
+=
+6
+,
+color
+=
+"wh
+ax
+.
+add_patch
+(
+Rectangle
+((
+placement
+.
+col
+-
+0.5
+,
+placement
+.
+row
+-
+0.5
+),
+5
+,
+5
+,
+fil
+handles
+,
+labels
+=
+ax
+.
+get_legend_handles_labels
+()
+ax
+.
+legend
+(
+dict
+(
+zip
+(
+labels
+,
+handles
+))
+.
+values
+(),
+dict
+(
+zip
+(
+labels
+,
+handles
+))
+.
+ke
+ax
+.
+set
+(
+xticks
+=
+range
+(
+NUM_COLS
+),
+yticks
+=
+range
+(
+NUM_ROWS
+),
+xlabel
+=
+"Column"
+,
+ylab
+title
+=
+"d = 3 placement (row 4, col 3)"
+)
+ax
+.
+invert_yaxis
+();
+ax
+.
+set_aspect
+(
+"equal"
+);
+fig
+.
+tight_layout
+();
+plt
+.
+show
+()
+track_b_progress_presentation about:srcdoc
+10 of 12
+03/12/2026, 22:56
+--- Page 11 ---
+Zero SWAPs and the length of a round
+Why SWAPs matter.
+ If a gate needs two qubits that are not neighbours, the compiler
+(Qiskit's transpiler) inserts SWAP gates to bring them together. SWAPs cost time and
+add errors, so a good placement needs none.
+What we check.
+1. 
+Compile one round of the code onto the placement. It should come out with the
+same 24 two-qubit gates it went in with, no SWAPs, and no qubit moved to a
+different place.
+2. 
+Repeat this for all 96 possible placements of the patch on the grid.
+3. 
+Ask Qiskit to schedule the round, using the gate durations of the model, and
+compare its length with the paper's: 2.39 µs with the standard readout and 1.59 µs
+with the short readout and fused reset. Most of a round is readout. We accept a
+difference of up to one single-qubit gate (40 ns).
+placement_ok
+=
+model_check
+.
+check_placement
+(
+backend
+,
+placement
+)
+all_ok
+=
+model_check
+.
+check_all_placements
+(
+backend
+)
+durations_ok
+=
+model_check
+.
+check_round_durations
+(
+backend
+,
+placement
+)
+Placement row 4, col 3, orientation 0: physical qubits [44, 45, 54, 55, 56, 
+57, 63, 64, 65, 66, 67, 73, 74, 75, 76, 85, 86]
+  grid rows 4 to 8, cols 3 to 7
+  24 CNOTs in, 24 CZs out, no SWAPs and no permutation: True -> PASS
+All placements: 96 of 96 need zero SWAPs -> PASS
+Round, long readout, fused reset: 2372 ns (gates 432 + readout 1940); PNNL 2
+390 ns (gates 450 + readout 1940); difference -18 ns -> PASS
+Round, short readout, fused reset: 1572 ns (gates 432 + readout 1140); PNNL 
+1590 ns (gates 450 + readout 1140); difference -18 ns -> PASS
+  (for reference, long readout with a separate reset: 2772 ns)
+Result.
+ Every one of the 96 placements routes with zero SWAPs. Our rounds are 18 ns
+shorter than PNNL's: our gate block is 4 CZ + 4 $\sqrt{X}$ layers (432 ns) against their
+450 ns.
+Open questions
+• 
+Gate block, 432 ns against 450 ns.
+ Buffers between pulses, or an extra layer in
+PNNL's native schedule? Revisit when we build our own CZ schedule.
+• 
+Reset error.
+ PNNL lists none; we use the long-readout error ("the same flip after
+reset").
+• 
+Which placement PNNL used.
+ Fig. 1a shows it, but the qubit indices are not listed.
+• 
+Meaning of the reported CZ error.
+ Isolated and full-layer errors differ about
+twofold; we will run both.
+• 
+Decoder gap.
+ PNNL's headline numbers use maximum-likelihood decoding; MWPM
+In [9]:
+track_b_progress_presentation about:srcdoc
+11 of 12
+03/12/2026, 22:56
+--- Page 12 ---
+will read somewhat higher.
+Next steps
+1. 
+Write our own d = 3 circuit in Stim using the chip's native gates (with track A).
+2. 
+Add noise to it from the model's error rates and durations.
+3. 
+Reproduce PNNL's d = 3 error per round (about 0.52%).
+4. 
+Give each qubit its own values, to model a realistic, uneven chip.
+5. 
+Sweeps: other codes (XZZX), weak qubits and larger distances.
+ 
+In [ ]:
+track_b_progress_presentation about:srcdoc
+12 of 12
+03/12/2026, 22:56
+=========================================
+FILE: QAMP2026_QEC_IBM_Quantum_Hardware.pptx
+
+
+```
+
+```python
+import pypdf
+import pandas as pd
+import numpy as np
+
+reader = pypdf.PdfReader("track_b_progress_presentation (1).pdf")
+print("Track B PDF pages:", len(reader.pages))
+for i, page in enumerate(reader.pages):
+    print(f"=== Track B Page {i+1} ===")
+    print(page.extract_text())
+
+for csv_name in ["ibm_phoenix_calibrations_2026-12-08T16_18_42Z.csv", "ibm_chicago_calibrations_2026-12-08T18_10_42Z.csv"]:
+    df = pd.read_csv(csv_name)
+    print("=========================================")
+    print("CSV:", csv_name, df.shape)
+    for col in df.columns:
+        s = df[col]
+        if pd.api.types.is_numeric_dtype(s):
+            print(f"  {col}: n={s.notna().sum()}/{len(s)}, mean={s.mean():.6g}, median={s.median():.6g}, std={s.std():.6g}, min={s.min():.6g}, max={s.max():.6g}")
+        else:
+            print(f"  {col}: n={s.notna().sum()}/{len(s)}, unique={s.nunique()}, sample={list(s.dropna().unique()[:3])}")
+
+    # Parse CZ error values to get stats across couplers
+    cz_vals = []
+    for val in df["CZ error"].dropna():
+        for part in str(val).split(";"):
+            if ":" in part:
+                _, v = part.split(":", 1)
+                try:
+                    cz_vals.append(float(v))
+                except ValueError:
+                    pass
+    if cz_vals:
+        arr = np.array(cz_vals)
+        print(f"  Parsed CZ error entries: count={len(arr)}, mean={arr.mean():.6g}, median={np.median(arr):.6g}, std={arr.std():.6g}, min={arr.min():.6g}, max={arr.max():.6g}")
+
+
+```
+
+```text
+Track B PDF pages: 12
+=== Track B Page 1 ===
+Track B: a minimal model of IBM Nighthawk
+for surface-code memory
+QAMP 2026, "Scaling the surface code on IBM Nighthawk"
+Track B builds a calibration-driven model of Nighthawk r2 (ibm_phoenix) and uses it to
+reproduce the distance-3 surface-code memory of Kan et al. (PNNL, arXiv:2610.23840).
+Later it runs sweeps over codes, placements and weak qubits.
+What this notebook shows
+1. 
+Goal, notation and target numbers
+2. 
+Data: what we can and cannot access
+3. 
+Checking the simulation toolchain
+4. 
+Building a Nighthawk model in Qiskit
+5. 
+Open questions and next steps
+Everything here runs on a laptop, with no IBM account and no QPU.
+What we have done so far
+1. 
+Plan.
+ Wrote the track B plan: Qiskit for the device, targets from PNNL.
+2. 
+Access check.
+ Confirmed that our IBM account cannot see ibm_phoenix, and
+chose a synthetic-calibration fallback.
+3. 
+Data.
+ Collected PNNL Table I and durations, and per-qubit snapshots of FakeMiami
+and FakeBerlin.
+4. 
+Toolchain check.
+ textbook d = 3 memory decodes correctly; passed on our
+machine.
+5. 
+Nighthawk model.
+NighthawkR2
+ backend with r2 durations and PNNL medians;
+d = 3 round placed with zero SWAPs on all 96 placements; passed on our machine.
+AI disclaimer.
+ The plan, code and this notebook were prepared with help
+from Claude, an AI assistant. Numbers quoted from Kan et al.
+(arXiv:2610.23840) were human checked against the paper.
+import
+numpy
+as
+np
+import
+pandas
+as
+pd
+import
+matplotlib.pyplot
+as
+plt
+from
+matplotlib.patches
+import
+Rectangle
+import
+m0_check_environment
+as
+toolchain
+from
+nighthawk_r2
+import
+NighthawkR2
+,
+NUM_ROWS
+,
+NUM_COLS
+,
+DURATIONS
+,
+ROUND_N
+In [1]:
+track_b_progress_presentation about:srcdoc
+1 of 12
+03/12/2026, 22:56
+=== Track B Page 2 ===
+from
+surface_code_d3
+import
+Placement
+,
+all_placements
+,
+physical_layout
+,
+roun
+import
+m1_check_backend
+as
+model_check
+plt
+.
+rcParams
+.
+update
+({
+"figure.dpi"
+:
+110
+,
+"font.size"
+:
+10
+})
+Notation
+A rotated surface code of distance $d$ stores one logical qubit in $d^2$ data qubits
+checked by $d^2 - 1$ measure qubits; d = 3 uses 17 qubits and corrects any single
+error. One 
+round
+ entangles each measure qubit with its neighbours through four CZ
+layers and reads it out. A check whose outcome changes between rounds is a 
+detection
+event
+; the decoder (PyMatching, minimum-weight perfect matching) pairs them to infer
+the errors.
+After $r$ rounds the 
+logical error probability
+ $\mathrm{LEP}(r)$ is the fraction of shots
+whose decoded result is wrong. Following PNNL, the error per round $\varepsilon$ and
+the suppression factor $\Lambda$ come from
+$$1 - 2\,\mathrm{LEP}(r) = A\,(1 - 2\varepsilon)^{r}, \qquad r \in \{3, 5, 9, 13\},$$
+$$\ln \varepsilon(d) = \alpha + \beta d, \qquad \Lambda = e^{-2\beta} \approx
+\frac{\varepsilon(d)}{\varepsilon(d+2)}.$$
+$A$ absorbs preparation and final readout errors. $\Lambda > 1$ means a larger code
+helps. A 
+placement
+ is the choice of which 17 physical qubits host the d = 3 patch.
+Target numbers (Kan et al., arXiv:2610.23840)
+Quantity
+Z memory
+X memory
+$\varepsilon$ at d = 3, optimized recipe
+0.526%
+0.523%
+$\varepsilon$ at d = 6 (other distance 3)
+0.244%
+0.220%
+$\Lambda$ over d = 3 to 6
+1.68
+1.85
+d = 3, long readout, fused reset, no echo
+0.82%
+1.67%
+d = 3, short readout, fused reset, no echo
+0.63%
+0.98%
+5-round LEP across 88 d = 3 placements
+3.4% to 17.2%
+6.0% to 39.8%
+First goal: the d = 3 rows. Stretch goal: $\Lambda$ and the spread over placements.
+Model architecture
+Layer
+Tool
+Holds
+1. Calibration
+CSV / pandas
+$T_1$, $T_2$, gate and readout
+track_b_progress_presentation about:srcdoc
+2 of 12
+03/12/2026, 22:56
+=== Track B Page 3 ===
+Layer
+Tool
+Holds
+errors, durations
+2. Device
+Qiskit 
+Target
+ in
+NighthawkR2(BackendV2)
+coupling map, basis, error and
+duration per qubit and coupler
+3. Code
+circuits
+Stim
+surface and XZZX memories on any
+placement
+4. Noise
+pass over the Stim circuit
+depolarizing, readout flips, $T_1$/
+$T_2$ idles
+5. Decode
+and fit
+PyMatching, sinter
+$\mathrm{LEP}(r)$, $\varepsilon$,
+$\Lambda$
+Calibrated errors $r$ become Stim probabilities $p$ through $p_{\mathrm{1Q}} =
+2\,r_{\mathrm{1Q}}$ and $p_{\mathrm{CZ}} = \tfrac{4}{3}\,r_{\mathrm{CZ}}$. Qiskit Aer
+is only a cross-check.
+Data access: ibm_phoenix is not visible
+check_ibm_phoenix_access.ipynb
+ showed that our IBM account sees only
+ibm_fez, ibm_kingston and ibm_marrakesh (Heron, 156 qubits), not ibm_phoenix.
+Fallback.
+ We combine two public sources:
+• 
+How good the chip is:
+ PNNL Table I medians and ranges for ibm_phoenix (three
+run days), and PNNL's gate and readout durations.
+• 
+How quality varies across the grid:
+FakeMiami
+ and 
+FakeBerlin
+ in qiskit-ibm-
+runtime, snapshots of older Nighthawk chips with the same 12 × 10 grid.
+For now, every qubit and coupler gets the PNNL median; realistic qubit-to-qubit variation
+comes later. If a phoenix snapshot becomes available, it drops in through the same
+calibration file.
+track_b_progress_presentation about:srcdoc
+3 of 12
+03/12/2026, 22:56
+=== Track B Page 4 ===
+table1
+=
+pd
+.
+read_csv
+(
+"data/pnnl_table1_ibm_phoenix.csv"
+)
+.
+set_index
+(
+"quantity
+table1
+[[
+"unit"
+,
+"day1_median"
+,
+"day1_min"
+,
+"day1_max"
+,
+"day3_median"
+]]
+unit
+day1_median
+day1_min
+day1_max
+day3_median
+quantity
+T1
+us
+190.00000
+66.00000
+310.0000
+181.00000
+T2
+us
+160.00000
+12.00000
+274.0000
+154.00000
+X_error
+1
+0.00019
+0.00012
+0.0025
+0.00021
+CZ_error
+1
+0.00140
+0.00087
+0.0160
+0.00160
+measure_error
+1
+0.00510
+0.00230
+0.0260
+0.00510
+measure_2_error
+1
+0.00440
+0.00070
+0.0870
+0.00420
+pd
+.
+read_csv
+(
+"data/pnnl_durations_ibm_phoenix.csv"
+)
+In [2]:
+Out[2]:
+In [3]:
+track_b_progress_presentation about:srcdoc
+4 of 12
+03/12/2026, 22:56
+=== Track B Page 5 ===
+key
+item
+duration
+unit
+approximate
+source
+quote
+0
+cz
+CZ
+68
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+Native CZ
+gates
+lasted 68
+ns
+1
+1q
+1Q (X, sqrt
+X)
+40
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+sqrt X and
+X gates
+lasted 40
+ns. Rz
+rotations ...
+2
+measure
+measure
+1940
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+compared
+with 1.94
+us for the
+standard
+measure...
+3
+measure_2
+measure_2
+1140
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+measure_2
+... reads a
+qubit in
+1.14 us on
+this...
+4
+reset
+separate
+reset
+400
+ns
+no
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+A separate
+reset
+added
+0.40 us
+5
+gate_block
+4 CZ
+layers + 1Q
+gates
+450
+ns
+yes
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+the four
+entangling
+layers and
+their
+associate...
+6
+round_long
+round,
+long
+readout
+2390
+ns
+yes
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+Rounds
+without
+reset or
+with fused
+reset
+laste...
+7
+round_short
+round,
+short
+readout
+1590
+ns
+yes
+Kan et al.
+arXiv:2610.23840v1,
+Methods A (p. 10)
+and 1.59
+us with the
+short
+readout
+The Nighthawk grid (FakeMiami snapshot)
+120 qubits on a 12 × 10 square grid, index $= 10 \times \mathrm{row} +
+\mathrm{column}$, 218 CZ couplers. Colour shows the snapshot's readout error per
+qubit; white lines are couplers, red ones are dead. These are older-chip numbers
+(readout about 1.8% against 0.51% on r2), so only the pattern is reused.
+from
+qiskit_ibm_runtime.fake_provider
+import
+FakeMiami
+Out[3]:
+In [4]:
+track_b_progress_presentation about:srcdoc
+5 of 12
+03/12/2026, 22:56
+=== Track B Page 6 ===
+fake
+=
+FakeMiami
+()
+ft
+=
+fake
+.
+target
+readout
+=
+np
+.
+array
+([
+ft
+[
+"measure"
+][(
+q
+,)]
+.
+error
+for
+q
+in
+range
+(
+fake
+.
+num_qubits
+cz
+=
+{
+tuple
+(
+sorted
+(
+e
+)):
+p
+.
+error
+for
+e
+,
+p
+in
+ft
+[
+"cz"
+]
+.
+items
+()}
+fig
+,
+ax
+=
+plt
+.
+subplots
+(
+figsize
+=
+(
+5.2
+,
+6
+))
+im
+=
+ax
+.
+imshow
+(
+readout
+*
+100
+,
+cmap
+=
+"viridis"
+,
+origin
+=
+"upper"
+)
+for
+(
+a
+,
+b
+),
+err
+in
+cz
+.
+items
+():
+(
+r0
+,
+c0
+),
+(
+r1
+,
+c1
+)
+=
+grid_position
+(
+a
+),
+grid_position
+(
+b
+)
+dead
+=
+err
+is
+None
+or
+err
+>=
+0.5
+ax
+.
+plot
+([
+c0
+,
+c1
+],
+[
+r0
+,
+r1
+],
+color
+=
+"red"
+if
+dead
+else
+"white"
+,
+lw
+=
+3
+if
+dead
+else
+0.8
+,
+alpha
+=
+1
+if
+dead
+else
+0.5
+,
+zorder
+=
+2
+if
+dea
+ax
+.
+set_xticks
+(
+range
+(
+NUM_COLS
+));
+ax
+.
+set_yticks
+(
+range
+(
+NUM_ROWS
+))
+ax
+.
+set_xlabel
+(
+"Column"
+);
+ax
+.
+set_ylabel
+(
+"Row"
+)
+ax
+.
+set_title
+(
+"FakeMiami: readout error (colour), dead couplers (red)"
+)
+fig
+.
+colorbar
+(
+im
+,
+ax
+=
+ax
+,
+label
+=
+"Readout error (%)"
+,
+shrink
+=
+0.7
+)
+fig
+.
+tight_layout
+();
+plt
+.
+show
+()
+n_dead
+=
+sum
+(
+1
+for
+e
+in
+cz
+.
+values
+()
+if
+e
+is
+None
+or
+e
+>=
+0.5
+)
+print
+(
+f
+"
+{
+fake
+.
+num_qubits
+}
+ qubits, 
+{
+len
+(
+cz
+)
+}
+ couplers, 
+{
+n_dead
+}
+ dead; median 
+120 qubits, 218 couplers, 7 dead; median readout error 1.79%
+Checking the simulation toolchain
+track_b_progress_presentation about:srcdoc
+6 of 12
+03/12/2026, 22:56
+=== Track B Page 7 ===
+Before modelling the chip, we check that the software works on a case where we already
+know the answer.
+1. 
+Same software for everyone.
+requirements.txt
+ pins every package version,
+so all of us get the same results.
+2. 
+A textbook code.
+ Stim generates a standard distance-3 surface-code memory:
+prepare the logical qubit in $|0\rangle$, measure the checks for 3 rounds, then read
+out. Stim can run (sample) this circuit many times; each run is a 
+shot
+.
+3. 
+Without noise.
+ No check should ever fire and the logical qubit should never flip. If
+one did, the circuit or the decoder would be wrong.
+4. 
+With a little noise.
+ We add a small error probability $p = 10^{-3}$ to every gate,
+reset and measurement. The decoder (PyMatching) looks at which checks fired and
+guesses which errors happened; we count the shots where its guess leaves the
+logical qubit flipped. The test passes if this happens in less than 1% of shots, which
+means error correction is doing its job.
+5. 
+The chip layout.
+ We load Qiskit's fake Nighthawk backend and confirm it has 120
+qubits and 218 couplers.
+toolchain
+.
+print_versions
+()
+noiseless_ok
+=
+toolchain
+.
+check_noiseless
+()
+errors
+,
+rate
+=
+toolchain
+.
+logical_error_rate
+(
+toolchain
+.
+surface_code_circuit
+(
+3
+print
+(
+f
+"p = 1e-3, d = 3, 3 rounds: 
+{
+errors
+}
+ logical errors in 100,000 shots 
+Python 3.12.0 on macOS-26.3.1-arm64-arm-64bit
+  qiskit               2.6.3
+  qiskit-ibm-runtime   0.52.1
+  qiskit-aer           0.18.4
+  stim                 1.16.0
+  pymatching           2.4.0
+  sinter               1.16.0
+  numpy                2.5.5
+  scipy                1.18.1
+  pandas               3.1.2
+  matplotlib           3.11.2
+Noiseless d = 3, 3 rounds: 0 shots with detection events, 0 logical flips in 
+1,000 shots -> PASS
+p = 1e-3, d = 3, 3 rounds: 77 logical errors in 100,000 shots (0.077%)
+Below threshold, a larger code helps
+Logical error per shot ($d$ rounds) against the physical error rate. The $d = 5$ curve
+falls below $d = 3$ for small $p$ and the curves cross near $p \approx 0.6\%$, the
+threshold of this simple noise model.
+p_values
+=
+np
+.
+geomspace
+(
+1e-3
+,
+1e-2
+,
+6
+)
+shots
+=
+50_000
+fig
+,
+ax
+=
+plt
+.
+subplots
+(
+figsize
+=
+(
+5.2
+,
+3.8
+))
+for
+d
+in
+(
+3
+,
+5
+):
+r
+=
+np
+.
+array
+([
+toolchain
+.
+logical_error_rate
+(
+toolchain
+.
+surface_code_circui
+In [5]:
+In [6]:
+track_b_progress_presentation about:srcdoc
+7 of 12
+03/12/2026, 22:56
+=== Track B Page 8 ===
+ax
+.
+errorbar
+(
+p_values
+,
+np
+.
+where
+(
+r
+>
+0
+,
+r
+,
+np
+.
+nan
+),
+yerr
+=
+np
+.
+sqrt
+(
+r
+*
+(
+1
+-
+marker
+=
+"o"
+,
+capsize
+=
+3
+,
+label
+=
+f
+"d = 
+{
+d
+}
+"
+)
+ax
+.
+plot
+(
+p_values
+,
+p_values
+,
+"k--"
+,
+lw
+=
+0.8
+,
+label
+=
+"$p_L = p$"
+)
+ax
+.
+set
+(
+xscale
+=
+"log"
+,
+yscale
+=
+"log"
+,
+xlabel
+=
+"Physical error rate $p$"
+,
+ylabel
+=
+"Logical error rate per shot"
+,
+title
+=
+"Rotated surface-code mem
+ax
+.
+grid
+(
+True
+,
+which
+=
+"both"
+,
+alpha
+=
+0.3
+);
+ax
+.
+legend
+()
+fig
+.
+tight_layout
+();
+plt
+.
+show
+()
+track_b_progress_presentation about:srcdoc
+8 of 12
+03/12/2026, 22:56
+=== Track B Page 9 ===
+Building a Nighthawk model in Qiskit
+Qiskit describes a chip with a 
+Target
+: the list of qubits, which pairs of qubits can do a
+two-qubit gate, the native gates, and the duration and error rate of each gate on each
+qubit or pair. We built our own target, wrapped in a backend called 
+NighthawkR2
+, in
+three steps.
+1. 
+Connectivity.
+ We copy the coupling map (which qubits are connected) from
+Qiskit's 
+FakeMiami
+, which has the same 12 × 10 grid. Its calibration numbers
+come from an older chip, so we throw them away.
+2. 
+Native gates.
+ CZ between neighbours; single-qubit gates $\sqrt{X}$, $X$ and
+$R_z$; two readouts, the standard 
+measure
+ and the faster 
+measure_2
+; and
+reset.
+3. 
+Numbers from the paper.
+ Durations from Methods A, and error rates, $T_1$ and
+$T_2$ from Table I. For now every qubit and coupler gets the same value, the
+median (day 1 by default).
+The cell below checks that every qubit and coupler carries exactly those values.
+backend
+=
+NighthawkR2
+(
+day
+=
+1
+)
+backend_ok
+=
+model_check
+.
+check_backend
+(
+backend
+)
+Backend nighthawk_r2_uniform: 120 qubits, 218 couplers, basis ['cz', 'delay'
+, 'id', 'measure', 'measure_2', 'reset', 'rz', 'sx', 'x']
+  PNNL day 1 medians: T1 190 us, T2 160 us, X 1.90e-04, CZ 1.40e-03, measure 
+5.10e-03, measure_2 4.40e-03
+  durations (ns): cz 68, sx 40, x 40, id 40, rz 0, measure 1940, measure_2 1
+140, reset 400
+  uniform on every qubit and coupler: True -> PASS
+A d = 3 patch on the grid
+To run a distance-3 code we need 17 qubits arranged so that each measure qubit is
+directly connected to the data qubits it checks.
+Stim's rotated code lives on a diagonal lattice. Rotating by 45 degrees,
+$$u = \tfrac{1}{2}(x + y), \qquad v = \tfrac{1}{2}(y - x),$$
+turns diagonal neighbours into grid neighbours, so the 17 qubits fill a 5 × 5 block. A
+corner and an orientation give $8 \times 6 \times 2 = 96$ placements.
+placement
+=
+Placement
+(
+row
+=
+4
+,
+col
+=
+3
+,
+orientation
+=
+0
+)
+layout
+=
+physical_layout
+(
+placement
+)
+qc
+,
+order
+=
+round_circuit
+(
+"long"
+,
+"fused"
+)
+measured
+=
+{
+order
+[
+i
+]
+for
+i
+in
+range
+(
+qc
+.
+num_qubits
+)
+if
+any
+(
+inst
+.
+operation
+.
+name
+in
+(
+"measure"
+,
+"measure_2"
+)
+and
+qc
+.
+fi
+for
+inst
+in
+qc
+.
+data
+)}
+In [7]:
+In [8]:
+track_b_progress_presentation about:srcdoc
+9 of 12
+03/12/2026, 22:56
+=== Track B Page 10 ===
+fig
+,
+ax
+=
+plt
+.
+subplots
+(
+figsize
+=
+(
+4.6
+,
+5.4
+))
+for
+a
+,
+b
+in
+{
+tuple
+(
+sorted
+(
+e
+))
+for
+e
+in
+backend
+.
+coupling_map
+.
+get_edges
+()}:
+(
+r0
+,
+c0
+),
+(
+r1
+,
+c1
+)
+=
+grid_position
+(
+a
+),
+grid_position
+(
+b
+)
+ax
+.
+plot
+([
+c0
+,
+c1
+],
+[
+r0
+,
+r1
+],
+color
+=
+"0.85"
+,
+lw
+=
+1
+,
+zorder
+=
+0
+)
+rows
+,
+cols
+=
+zip
+(
+*
+[
+grid_position
+(
+q
+)
+for
+q
+in
+range
+(
+NUM_ROWS
+*
+NUM_COLS
+)])
+ax
+.
+scatter
+(
+cols
+,
+rows
+,
+s
+=
+25
+,
+color
+=
+"0.75"
+,
+zorder
+=
+1
+)
+for
+stim_q
+,
+phys
+in
+layout
+.
+items
+():
+r
+,
+c
+=
+grid_position
+(
+phys
+)
+is_measure
+=
+stim_q
+in
+measured
+ax
+.
+scatter
+(
+c
+,
+r
+,
+s
+=
+140
+,
+zorder
+=
+2
+,
+color
+=
+"tab:orange"
+if
+is_measure
+else
+label
+=
+"measure qubit"
+if
+is_measure
+else
+"data qubit"
+)
+ax
+.
+text
+(
+c
+,
+r
+,
+str
+(
+phys
+),
+ha
+=
+"center"
+,
+va
+=
+"center"
+,
+fontsize
+=
+6
+,
+color
+=
+"wh
+ax
+.
+add_patch
+(
+Rectangle
+((
+placement
+.
+col
+-
+0.5
+,
+placement
+.
+row
+-
+0.5
+),
+5
+,
+5
+,
+fil
+handles
+,
+labels
+=
+ax
+.
+get_legend_handles_labels
+()
+ax
+.
+legend
+(
+dict
+(
+zip
+(
+labels
+,
+handles
+))
+.
+values
+(),
+dict
+(
+zip
+(
+labels
+,
+handles
+))
+.
+ke
+ax
+.
+set
+(
+xticks
+=
+range
+(
+NUM_COLS
+),
+yticks
+=
+range
+(
+NUM_ROWS
+),
+xlabel
+=
+"Column"
+,
+ylab
+title
+=
+"d = 3 placement (row 4, col 3)"
+)
+ax
+.
+invert_yaxis
+();
+ax
+.
+set_aspect
+(
+"equal"
+);
+fig
+.
+tight_layout
+();
+plt
+.
+show
+()
+track_b_progress_presentation about:srcdoc
+10 of 12
+03/12/2026, 22:56
+=== Track B Page 11 ===
+Zero SWAPs and the length of a round
+Why SWAPs matter.
+ If a gate needs two qubits that are not neighbours, the compiler
+(Qiskit's transpiler) inserts SWAP gates to bring them together. SWAPs cost time and
+add errors, so a good placement needs none.
+What we check.
+1. 
+Compile one round of the code onto the placement. It should come out with the
+same 24 two-qubit gates it went in with, no SWAPs, and no qubit moved to a
+different place.
+2. 
+Repeat this for all 96 possible placements of the patch on the grid.
+3. 
+Ask Qiskit to schedule the round, using the gate durations of the model, and
+compare its length with the paper's: 2.39 µs with the standard readout and 1.59 µs
+with the short readout and fused reset. Most of a round is readout. We accept a
+difference of up to one single-qubit gate (40 ns).
+placement_ok
+=
+model_check
+.
+check_placement
+(
+backend
+,
+placement
+)
+all_ok
+=
+model_check
+.
+check_all_placements
+(
+backend
+)
+durations_ok
+=
+model_check
+.
+check_round_durations
+(
+backend
+,
+placement
+)
+Placement row 4, col 3, orientation 0: physical qubits [44, 45, 54, 55, 56, 
+57, 63, 64, 65, 66, 67, 73, 74, 75, 76, 85, 86]
+  grid rows 4 to 8, cols 3 to 7
+  24 CNOTs in, 24 CZs out, no SWAPs and no permutation: True -> PASS
+All placements: 96 of 96 need zero SWAPs -> PASS
+Round, long readout, fused reset: 2372 ns (gates 432 + readout 1940); PNNL 2
+390 ns (gates 450 + readout 1940); difference -18 ns -> PASS
+Round, short readout, fused reset: 1572 ns (gates 432 + readout 1140); PNNL 
+1590 ns (gates 450 + readout 1140); difference -18 ns -> PASS
+  (for reference, long readout with a separate reset: 2772 ns)
+Result.
+ Every one of the 96 placements routes with zero SWAPs. Our rounds are 18 ns
+shorter than PNNL's: our gate block is 4 CZ + 4 $\sqrt{X}$ layers (432 ns) against their
+450 ns.
+Open questions
+• 
+Gate block, 432 ns against 450 ns.
+ Buffers between pulses, or an extra layer in
+PNNL's native schedule? Revisit when we build our own CZ schedule.
+• 
+Reset error.
+ PNNL lists none; we use the long-readout error ("the same flip after
+reset").
+• 
+Which placement PNNL used.
+ Fig. 1a shows it, but the qubit indices are not listed.
+• 
+Meaning of the reported CZ error.
+ Isolated and full-layer errors differ about
+twofold; we will run both.
+• 
+Decoder gap.
+ PNNL's headline numbers use maximum-likelihood decoding; MWPM
+In [9]:
+track_b_progress_presentation about:srcdoc
+11 of 12
+03/12/2026, 22:56
+=== Track B Page 12 ===
+will read somewhat higher.
+Next steps
+1. 
+Write our own d = 3 circuit in Stim using the chip's native gates (with track A).
+2. 
+Add noise to it from the model's error rates and durations.
+3. 
+Reproduce PNNL's d = 3 error per round (about 0.52%).
+4. 
+Give each qubit its own values, to model a realistic, uneven chip.
+5. 
+Sweeps: other codes (XZZX), weak qubits and larger distances.
+ 
+In [ ]:
+track_b_progress_presentation about:srcdoc
+12 of 12
+03/12/2026, 22:56
+=========================================
+CSV: ibm_phoenix_calibrations_2026-12-08T16_18_42Z.csv (120, 21)
+  Qubit: n=120/120, mean=59.5, median=59.5, std=34.7851, min=0, max=119
+  T1 (us): n=119/120, mean=171.15, median=179.394, std=55.5695, min=16.8822, max=291.143
+  T2 (us): n=119/120, mean=147.339, median=146.265, std=50.1558, min=10.1379, max=287.85
+  Readout assignment error: n=120/120, mean=0.0134755, median=0.00463867, std=0.0480939, min=0.00146484, max=0.499756
+  Init error: n=118/120, mean=0.000140381, median=3.25328e-05, std=0.000326453, min=1e-05, max=0.00239441
+  Prob meas0 prep1: n=120/120, mean=0.0174459, median=0.00708008, std=0.0502915, min=0.00170898, max=0.498291
+  Prob meas1 prep0: n=120/120, mean=0.00950521, median=0.00195312, std=0.0471105, min=0, max=0.501221
+  Readout length (ns): n=120/120, mean=1340, median=1340, std=0, min=1340, max=1340
+  ID error: n=118/120, mean=0.000457565, median=0.000236099, std=0.000963414, min=0.000111027, max=0.00936952
+  Single-qubit gate length (ns): n=120/120, mean=40, median=40, std=0, min=40, max=40
+  RX error: n=118/120, mean=0.000457565, median=0.000236099, std=0.000963414, min=0.000111027, max=0.00936952
+  Z-axis rotation (rz) error: n=120/120, mean=0, median=0, std=0, min=0, max=0
+  √x (sx) error: n=118/120, mean=0.000457565, median=0.000236099, std=0.000963414, min=0.000111027, max=0.00936952
+  Pauli-X error: n=118/120, mean=0.000457565, median=0.000236099, std=0.000963414, min=0.000111027, max=0.00936952
+  XSLOW error: n=118/120, mean=0.000457565, median=0.000236099, std=0.000963414, min=0.000111027, max=0.00936952
+  CZ error: n=119/120, unique=119, sample=['1:0.0010647605198760846;10:0.0017196866337689798', '2:0.00120181684128845;11:0.001462279186973059;0:0.0010647605198760846', '1:0.00120181684128845;3:0.0022463674472626427;12:0.0026265036574729117']
+  Gate length (ns): n=120/120, unique=120, sample=['1:68;10:68', '2:68;11:68;0:68', '1:68;3:68;12:68']
+  RZZ error: n=119/120, unique=119, sample=['1:0.0030059927864890534;10:0.0020593693535836677', '2:0.00412856397449482;11:0.004225492362238847;0:0.0030059927864890534', '1:0.00412856397449482;3:0.001576065441454222;12:0.002750170700972221']
+  MEASURE error: n=120/120, mean=0.0134755, median=0.00463867, std=0.0480939, min=0.00146484, max=0.499756
+  MEASURE_2 error: n=120/120, mean=0.0148722, median=0.00476074, std=0.0505346, min=0.00109863, max=0.496948
+  Operational: n=120/120, unique=1, sample=['Yes']
+  Parsed CZ error entries: count=428, mean=0.00634338, median=0.00179552, std=0.0199582, min=0.000745649, max=0.186022
+=========================================
+CSV: ibm_chicago_calibrations_2026-12-08T18_10_42Z.csv (120, 21)
+  Qubit: n=120/120, mean=59.5, median=59.5, std=34.7851, min=0, max=119
+  T1 (us): n=120/120, mean=172.067, median=185.147, std=58.7547, min=7.81159, max=290.736
+  T2 (us): n=120/120, mean=176.037, median=168.425, std=102.775, min=12.097, max=381.118
+  Readout assignment error: n=120/120, mean=0.010199, median=0.00616455, std=0.0111278, min=0.00134277, max=0.0634766
+  Init error: n=111/120, mean=0.000131361, median=3.48563e-05, std=0.000239701, min=1e-05, max=0.00150396
+  Prob meas0 prep1: n=120/120, mean=0.0157593, median=0.00964355, std=0.0184929, min=0.00195312, max=0.125977
+  Prob meas1 prep0: n=120/120, mean=0.00463867, median=0.00231934, std=0.00828115, min=0, max=0.0603027
+  Readout length (ns): n=120/120, mean=1340, median=1340, std=0, min=1340, max=1340
+  ID error: n=120/120, mean=0.000448163, median=0.000195675, std=0.000893275, min=7.20041e-05, max=0.00708915
+  Single-qubit gate length (ns): n=120/120, mean=32.4, median=32, std=2.50847, min=32, max=48
+  RX error: n=120/120, mean=0.000448163, median=0.000195675, std=0.000893275, min=7.20041e-05, max=0.00708915
+  Z-axis rotation (rz) error: n=120/120, mean=0, median=0, std=0, min=0, max=0
+  √x (sx) error: n=120/120, mean=0.000448163, median=0.000195675, std=0.000893275, min=7.20041e-05, max=0.00708915
+  Pauli-X error: n=120/120, mean=0.000448163, median=0.000195675, std=0.000893275, min=7.20041e-05, max=0.00708915
+  XSLOW error: n=120/120, mean=0.000448163, median=0.000195675, std=0.000893275, min=7.20041e-05, max=0.00708915
+  CZ error: n=120/120, unique=120, sample=['1:0.001805828425383793;10:0.0016020108525950927', '2:0.0011199913493776248;11:0.001353304219146645;0:0.001805828425383793', '1:0.0011199913493776248;3:0.021113965484976877']
+  Gate length (ns): n=120/120, unique=120, sample=['1:68;10:108', '2:68;11:68;0:68', '1:68;3:68;12:68']
+  RZZ error: n=120/120, unique=120, sample=['1:0.001498031096315161;10:0.0019256561722295895', '2:0.0040640005484191555;11:0.0016570405354852658;0:0.001498031096315161', '1:0.0040640005484191555;3:0.04088883512364955']
+  MEASURE error: n=120/120, mean=0.010199, median=0.00616455, std=0.0111278, min=0.00134277, max=0.0634766
+  MEASURE_2 error: n=120/120, mean=0.0104736, median=0.00561523, std=0.0153938, min=0.0012207, max=0.140381
+  Operational: n=120/120, unique=1, sample=['Yes']
+  Parsed CZ error entries: count=416, mean=0.00652736, median=0.00181405, std=0.0144629, min=0.00083046, max=0.127517
+
+
+```
+
+Got it—let’s slow down and walk through everything clearly, thoroughly, and from scratch so you have the full picture without feeling rushed or glossed over.
+
+---
+
+### Part 1: What the Whole Project Is About & What We Aim to Do
+
+#### 1. The Big Problem Behind the Project
+
+Quantum computers are getting bigger, but individual physical quantum operations still make mistakes—roughly **1 in 1,000 operations** fails on today’s best physical qubits. If a future fault-tolerant machine (such as IBM’s planned **Starling** vision of around 200 logical qubits running ~100 million operations) needs logical operations to succeed reliably at that scale, physical error rates alone are not enough.
+
+To solve this, **quantum error correction (QEC)** spreads a single *logical* qubit across many *physical* qubits and repeatedly checks for errors without measuring (and collapsing) the stored quantum state itself:
+
+* **Data qubits** hold the shared logical state.
+
+
+* **Measure (syndrome) qubits** entangle with neighboring data qubits to check parities (catching bit flips and phase flips).
+
+
+* A **detection event** happens when a parity check changes from one round to the next, signaling that an error likely occurred nearby.
+
+
+* A **decoder** looks at the pattern of detection events across space and time, guesses what physical errors happened, and tracks/applies the correction so the logical qubit survives.
+
+
+
+#### 2. Why IBM Nighthawk—and Why "Hardware-Aware"?
+
+IBM’s **Nighthawk** architecture uses a **$12 \times 10$ square grid of 120 qubits with 218 tunable couplers**. Unlike IBM’s earlier heavy-hex chips (where each qubit has at most 3 neighbors), a square grid gives up to 4 neighbors per qubit, matching 2D surface-code parity checks naturally and including fast per-qubit dissipative reset ($\approx 400\text{ ns}$).
+
+Recent Nighthawk preprints (from October–November 2026 on `ibm_phoenix`, including Kan et al. *arXiv:2610.23840*, Harper et al. *arXiv:2610.32347*, and Liao et al. *arXiv:2611.22035*) show encouraging progress alongside a clear **gap between simple/ideal simulations and real hardware results**:
+
+* With ideal or simple uniform assumptions, a distance-5 ($d=5$) surface code might look like it achieves $\sim 0.11\%$ error per round ($\Lambda \approx 2.85$), or $\sim 0.28\%$ when adding basic weak qubits/couplers in a simple simulation.
+
+
+* In reported hardware measurements (e.g., Harper et al. at $d=5$), error per round is around $\sim 0.86\%$ and $\Lambda$ sits around $\sim 1.0\text{--}1.85$.
+
+
+
+The gap comes from real-device effects that grow as patches get larger (such as $d=5$, where only 16 placements fit on the grid and cover ~41% of the chip):
+
+* **Weak qubits and couplers** that cannot always be dodged on larger patches
+
+
+* **Leakage** out of the computational subspace that lingers and corrupts neighbors over rounds
+
+
+* **Dephasing during relatively slow readout** (~1.1–1.94 $\mu\text{s}$), which accounts for a large share of the modeled error budget
+
+
+* **Crosstalk and time drift** across gates and hours
+
+
+* **Decoder noise mismatch**, where the decoder uses inaccurate or overly uniform noise assumptions
+
+
+
+#### 3. Our Project Goals & Four "Hardware-Aware Levers"
+
+Our goal is to build an open-source **hardware-aware QEC toolkit and benchmark**—primarily **in simulation on our own machines** (any IBM hardware run requires explicit mentor approval and an agreed QPU-time budget). We test four hardware-aware levers:
+
+* **Walking circuits + fast reset:** Swapping data and measure roles across rounds so every qubit gets reset periodically via Nighthawk’s ~400 ns dissipative reset instead of letting leaked states linger.
+
+
+* **Defect-aware layouts:** Choosing or shaping patch placements around the worst weak qubits/couplers.
+
+
+* **Noise-tailored XZZX frames:** Rotating single-qubit bases on alternating data qubits to better handle dephasing-dominated noise.
+
+
+* **Learned / data-fitted noise models & stronger decoders:** Feeding realistic per-qubit/device error information into decoding and comparing matching against stronger decoders.
+
+
+
+Key benchmark goals include driving $d=5$ per-round error down toward $\le 0.25\%$ (across both $X$ and $Z$ bases), reaching $\Lambda \ge 2$ from $d=3$ to $d=5$ averaged over placements, keeping error flat over long round counts (150+ up to 500+ rounds), and delivering a clean open-source repository, technical report, and QAMP showcase.
+
+---
+
+### Part 2: Top-to-Bottom Architecture, Dependencies & Your Colleagues' Progress
+
+#### How the Project Flows From Top to Bottom
+
+Every QEC simulation run follows a clear chain from **hardware model $\rightarrow$ circuit construction $\rightarrow$ noisy syndrome sampling $\rightarrow$ decoding & error-suppression metrics**:
+
+1. **Track B — Noise Model & Device Calibration (`NighthawkR2` + Stim Noise)**
+
+
+* Models the Nighthawk $12 \times 10$ topology, native gates (`cz`, `sx`, `x`, `rz`, `id`, `delay`, `reset`, `measure`, `measure_2`), gate/readout durations, and error rates ($T_1$, $T_2$, 1Q/CZ/readout/reset errors).
+
+
+* Converts calibrated device errors into **Stim** noise probabilities (for example, $p_{\mathrm{1Q}} = 2\,r_{\mathrm{1Q}}$ and $p_{\mathrm{CZ}} = \frac{4}{3}\,r_{\mathrm{CZ}}$) and models idles/readouts.
+
+
+
+
+2. **Track A — Circuits & Layouts (Qiskit + Stim)**
+
+
+* Builds surface-code memory circuits on the $12 \times 10$ grid: static circuits ($d=3$, $d=5$), **walking circuits**, **defect-aware layouts**, and **XZZX circuits**, handling layout mapping and routing cleanly.
+
+
+
+
+3. **Track C — Decoders & Error-Suppression Evaluation (Your Track: PyMatching, DEMs, BP / Neural)**
+
+
+* Takes the noisy circuits / **Detector Error Models (DEMs)** from combining Track A and Track B, decodes detection events, computes **Logical Error Probability ($\mathrm{LEP}(r)$)**, fits **error per round ($\varepsilon$)** and **suppression factor ($\Lambda$)**, tests decoder noise mismatch, and compares baseline matching against data-fitted priors and advanced decoders.
+
+
+
+
+
+#### Exact Dependencies Between Your Work (Track C) and Tracks A & B
+
+* **What Track C needs from Track A:** Valid, working surface-code circuits (starting at $d=3$, then $d=5$, across round counts $r$, placements, and circuit families like static, walking, defect-aware, and XZZX) with accurate **detector** and **logical observable** annotations so decoding actually measures logical flips properly.
+
+
+* **What Track C needs from Track B:** Noisy circuits or noise-model parameters (uniform medians first, then heterogeneous per-qubit/coupler values, weak qubits, and dephasing/biased regimes) so you can generate realistic DEMs and sample noisy syndromes.
+
+
+* **What Tracks A & B need back from Track C:** Quantitative proof of whether a circuit modification or noise model helps or hurts once decoded—plus visibility into how much **decoder mismatch** inflates logical errors when a decoder uses the wrong noise assumptions.
+
+
+
+#### Progress Made by Your Colleagues
+
+**1. Track B Progress (`track_b_progress_presentation (1).pdf`)**
+
+* Checked IBM account access and confirmed `ibm_phoenix` is not visible on the account (only `ibm_fez`, `ibm_kingston`, and `ibm_marrakesh` Heron 156-qubit backends appear), establishing a fallback combining Kan et al. Table I medians/ranges and durations with `FakeMiami` and `FakeBerlin` ($12 \times 10$) grid snapshots.
+
+
+* Verified the local simulation stack (`Python 3.12.0`, `Qiskit 2.6.3`, `qiskit-ibm-runtime 0.52.1`, `qiskit-aer 0.18.4`, `Stim 1.16.0`, `PyMatching 2.4.0`, `sinter 1.16.0`, `numpy 2.5.5`, `scipy 1.18.1`, `pandas 3.1.2`, `matplotlib 3.11.2`), passing a noiseless $d=3$ check (0 detection events and 0 logical flips in 1,000 shots), getting 77 logical errors in 100,000 shots (0.077%) at $p = 10^{-3}$ ($d=3$, 3 rounds), and observing a threshold crossing near $p \approx 0.6\%$ in a simple $d=3$ vs. $d=5$ sweep.
+
+
+* Built `NighthawkR2` (120 qubits, 218 couplers, PNNL day-1 medians, native gates including both `measure` and `measure_2`) and verified **zero SWAPs across all 96 possible $d=3$ placements** ($8 \times 6 \times 2$), with scheduled round lengths of **2372 ns** (long readout + fused reset vs. PNNL’s 2390 ns) and **1572 ns** (short readout + fused reset vs. PNNL’s 1590 ns)—within 18 ns of PNNL.
+
+
+* Outlined open questions and next steps: the 18 ns gate-block difference (432 ns vs. 450 ns), reset error modeling, unknown exact PNNL placement indices, isolated vs. full-layer CZ error definitions, and the decoder gap (MLE vs. MWPM), followed by building the native $d=3$ Stim circuit with Track A, adding noise, reproducing PNNL’s $\sim 0.52\%$ error per round, adding per-qubit variation, and running sweeps.
+
+
+
+**2. Calibration CSV Progress (`ibm_phoenix_calibrations_2026-12-08T16_18_42Z.csv` and `ibm_chicago_calibrations_2026-12-08T18_10_42Z.csv`)**
+Both files are 120-row by 21-column calibration tables captured on **December 8, 2026**, with all 120 qubits marked `Operational = Yes`. Here is what the numbers show across both snapshots:
+
+| Metric | `ibm_phoenix` CSV (n=120 rows) | `ibm_chicago` CSV (n=120 rows) |
+| --- | --- | --- |
+| **`T1 (us)`** | median `179.39`, mean `171.15`, min `16.88`, max `291.14` (119 non-null) | median `185.15`, mean `172.07`, min `7.81`, max `290.74` (120 non-null) |
+| **`T2 (us)`** | median `146.27`, mean `147.34`, min `10.14`, max `287.85` (119 non-null) | median `168.43`, mean `176.04`, min `12.10`, max `381.12` (120 non-null) |
+| **Readout / `MEASURE` error** | median `0.004639`, mean `0.013476`, min `0.001465`, max `0.499756` | median `0.006165`, mean `0.010199`, min `0.001343`, max `0.063477` |
+| **`MEASURE_2` error** | median `0.004761`, mean `0.014872`, min `0.001099`, max `0.496948` | median `0.005615`, mean `0.010474`, min `0.001221`, max `0.140381` |
+| **`√x (sx)` error** | median `0.000236`, mean `0.000458`, min `0.000111`, max `0.009370` (118 non-null) | median `0.000196`, mean `0.000448`, min `7.20e-05`, max `0.007089` (120 non-null) |
+| **Parsed `CZ error` pairs** | 428 entries: median `0.001796`, mean `0.006343`, min `0.000746`, max `0.186022` | 416 entries: median `0.001814`, mean `0.006527`, min `0.000830`, max `0.127517` |
+
+Both CSVs also record `Init error`, directional readout probabilities (`Prob meas0 prep1`, `Prob meas1 prep0`), `Readout length (ns)` (1340 ns across all rows), `ID error`, `Single-qubit gate length (ns)` (40 ns in Phoenix; 32–48 ns in Chicago), `RX error`, `Z-axis rotation (rz) error` (0), `Pauli-X error`, `XSLOW error`, per-neighbor `Gate length (ns)` strings, and `RZZ error` strings. Crucially, the wide spread between medians and extreme max/min values confirms that **real chips have strong qubit-to-qubit and coupler-to-coupler non-uniformity**—which directly feeds into testing defect-aware layouts and data-fitted decoders.
+
+---
+
+### Part 3: Your Part (Track C: Decoders) — Detailed Walkthrough From Scratch to Finish
+
+In **Track C**, you are the **decoder and error-suppression analyst**. While Track B builds the noise model and Track A builds the circuits, **your job is to determine how accurately errors can be inferred from syndromes, how much logical error actually occurs, and whether error suppression ($\Lambda$) improves across codes, layouts, noise regimes, and decoders**.
+
+#### Phase 1: Master the Decoding Math & Evaluation Pipeline
+
+Before running large sweeps, make sure your calculation pipeline is rock-solid on every metric:
+
+1. **Detection events & observables:** In a Stim circuit, detectors compare parity measurements between rounds so a clean circuit produces zero detection events, while physical errors flip specific detectors and possibly the logical observable.
+
+
+2. **Logical Error Probability ($\mathrm{LEP}(r)$):** For a circuit run for $r$ rounds over $N_{\text{shots}}$ trials, decode each shot’s detector record to predict whether the logical observable flipped, compare against the true logical observable, and compute:
+
+$$\mathrm{LEP}(r) = \frac{\text{number of logical errors}}{\text{total shots}}$$
+
+
+
+(along with standard binomial uncertainty $\sigma = \sqrt{\mathrm{LEP}(1-\mathrm{LEP})/N_{\text{shots}}}$).
+
+
+3. **Error per round ($\varepsilon$):** Following Kan et al. as laid out in Track B, fit across round counts (such as $r \in \{3, 5, 9, 13\}$):
+
+$$1 - 2\,\mathrm{LEP}(r) = A\,(1 - 2\varepsilon)^r$$
+
+
+
+where $A$ captures state-preparation and final readout boundary effects, and $\varepsilon$ is the per-round logical error rate.
+
+
+4. **Suppression factor ($\Lambda$):** Compare error rates across code distances (such as $d=3$ to $d=5$):
+
+$$\Lambda = e^{-2\beta} \approx \frac{\varepsilon(d)}{\varepsilon(d+2)} \quad \text{from} \quad \ln \varepsilon(d) = \alpha + \beta d$$
+
+
+
+Values of $\Lambda > 1$ mean increasing distance suppresses logical errors.
+
+
+
+#### Phase 2: Build the PyMatching Baseline on $d=3$ (First Milestone)
+
+1. Take Track A’s $d=3$ surface-code circuit and Track B’s initial noise model (starting with uniform/median parameters).
+
+
+2. Extract the **Detector Error Model (DEM)** from the noisy Stim circuit (`dem = circuit.detector_error_model(decompose_errors=True)`).
+3. Initialize `pymatching.Matching.from_detector_error_model(dem)` and sample shots (using `stim.Circuit.compile_detector_sampler()` or `sinter` when scaling to large shot counts).
+
+
+4. Compute $\mathrm{LEP}(r)$ across rounds and fit $\varepsilon$. Check how your MWPM result compares against the PNNL $d=3$ reference ($\sim 0.52\%$ per round) and document any **decoder gap** (since MWPM is fast and graph-based, whereas maximum-likelihood decoding can achieve lower error).
+
+
+
+#### Phase 3: Scale to $d=5$ and Measure $\Lambda$ Across Placements & Bases
+
+1. Once $d=3$ works cleanly, expand to $d=5$ circuits (remembering that $d=5$ has only 16 possible placements on the $12 \times 10$ grid and covers ~41% of the chip, making it far more sensitive to weak qubits/couplers than $d=3$'s 96 placements).
+
+
+2. Evaluate **both $X$ and $Z$ memory bases** across multiple placements rather than cherry-picking a single "best" spot.
+
+
+3. Compute $\varepsilon(d=3)$, $\varepsilon(d=5)$, and $\Lambda$ across placements—observing both the average $\Lambda$ and how much $\Lambda$ spreads when weak qubits or couplers sit inside the patch.
+
+
+
+#### Phase 4: Investigate Decoder Noise Mismatch & Data-Fitted Noise Priors
+
+1. A major reason decoders underperform on hardware is **decoder mismatch**: the decoder assumes uniform or outdated error rates that do not match the actual noise distribution of the circuit/device.
+
+
+2. Build an experiment where:
+* **True data** comes from a heterogeneous/realistic noise model (for example, per-qubit/coupler variations derived from the calibration CSVs or `FakeMiami`/`FakeBerlin` patterns, weak qubits, or extra readout dephasing).
+
+
+* **Baseline decoder** decodes using a uniform or mismatched DEM.
+* **Data-fitted decoder** builds its DEM/weights from the true/calibrated per-element error model (or learned/estimated noise statistics).
+
+
+
+
+3. Measure the exact multiplicative reduction in logical error rate (and gain in $\Lambda$) from fixing decoder mismatch.
+
+
+
+#### Phase 5: Stretch Goal — Relay-BP or Neural Decoder (PyTorch)
+
+1. After establishing your PyMatching + data-fitted baseline, test a stronger decoder—either **Relay-BP** (belief propagation with relay/disambiguation for tricky/loopy or non-matching structures) or a **neural decoder in PyTorch** trained on sampled detector syndromes and logical observable targets (using a GPU if available).
+
+
+2. Run apples-to-apples comparisons against PyMatching on the same circuits and noise models (especially when noise is biased/dephasing-heavy, as in XZZX, or when non-uniform/correlated errors appear).
+
+
+3. Track both **accuracy ($\mathrm{LEP}$, $\varepsilon$, $\Lambda$)** and **computational cost / runtime** so you can give honest trade-offs rather than hype.
+
+
+
+#### Phase 6: Cross-Lever Evaluation, Ablations & Final Deliverables
+
+1. Bring all four hardware-aware levers together in structured ablations (walking circuits + fast reset, defect-aware layouts, XZZX frames, and learned/data-fitted noise & decoders) across round counts (including long-round behavior up to 150+ / 500+ rounds).
+
+
+2. Produce clean plots (error per round vs. distance/placement, $\Lambda$ distributions, round-scaling curves, and decoder comparison charts), reproducible code/notebooks in the shared repository, and your sections of the technical report and QAMP presentation.
+
+
+
+---
+
+Whenever you're ready, we can take this one small piece at a time—for instance, writing a clean starter script for **Phase 2** (DEM $\rightarrow$ PyMatching $\rightarrow$ $\mathrm{LEP}(r)$ $\rightarrow$ $\varepsilon$ fit) or exploring weak qubits in the two CSVs. What feels easiest to tackle next?
